@@ -381,6 +381,13 @@ class Betonomeshalka(loader.Module):
         self._agent_pending: dict = {}
 
     async def on_unload(self):
+        pending = getattr(self, "_agent_pending", None)
+        if pending:
+            for entry in list(pending.values()):
+                fut = entry.get("fut") if isinstance(entry, dict) else None
+                if fut is not None and not fut.done():
+                    fut.cancel()
+            pending.clear()
         session = getattr(self, "_session", None)
         if session:
             await session.close()
@@ -543,6 +550,8 @@ class Betonomeshalka(loader.Module):
                     except Exception as exc:
                         logger.error("[betonomeshalka] download failed: %r", exc)
                         return [], "не смог скачать файл"
+                    if not raw:
+                        return [], "файл пустой"
                     text = raw[:MAX_TEXT_DOC * 2].decode("utf-8", errors="replace")
                     cut = "\n…(обрезано)" if len(text) > MAX_TEXT_DOC else ""
                     return [{"type": "text",
@@ -729,6 +738,9 @@ class Betonomeshalka(loader.Module):
                                or "ошибка API при опросе")
                         raise GeminiError(friendly_error(0, err))
 
+                if status in ("in_progress", "queued"):
+                    raise GeminiError(f"превышено время ожидания ({POLL_TIMEOUT}с)")
+
                 if status == "failed":
                     errors = data.get("errors") or []
                     msg = (errors[0].get("message")
@@ -763,23 +775,49 @@ class Betonomeshalka(loader.Module):
                     dbg["attempts"].append(f"ошибка: {str(exc)[:200]}")
                 raise
 
-    async def _ask(self, parts: list, ctx_key: str, key: str) -> str:
+    def _build_body(self, parts: list, ctx_key: Optional[str] = None, *,
+                    store: bool = False, tools: Optional[list] = None,
+                    system_extra: str = "", prev_id: str = "") -> tuple:
         model = self._model()
-        body: dict = {"model": model, "input": parts}
+        body: dict = {"model": model, "input": parts, "store": store}
         # thinking_level понимают только Gemini 3; gemma и компания отвечают ошибкой
         if model.lower() not in THINK_UNSUPPORTED:
             body["generation_config"] = {"thinking_level": self._think()}
         si = self._system_instruction()
-        if si:
-            body["system_instruction"] = si
-        ctx_on = bool(self._get("ctx", False))
-        body["store"] = ctx_on  # без контекста запросы не хранятся на сервере
-        if ctx_on:
+        sys_txt = (f"{si}\n{system_extra}" if si and system_extra
+                   else (si or system_extra))
+        if sys_txt:
+            body["system_instruction"] = sys_txt
+        if tools is not None:
+            body["tools"] = tools
+        if prev_id:
+            body["previous_interaction_id"] = prev_id
+        elif ctx_key is not None and bool(self._get("ctx", False)):
             # цепочка хранится как «модель|id»: чужой interaction_id Google бракует
             saved = self._get(f"ctx_{ctx_key}", "") or ""
             m, _, prev = saved.partition("|")
             if prev and m == model:
                 body["previous_interaction_id"] = prev
+        return model, body
+
+    def _attach_debug(self, text: str, dbg: Optional[dict], t0: float,
+                      *, is_error: bool = False) -> str:
+        if dbg is None:
+            return text
+        elapsed = time.monotonic() - t0
+        dbg["attempts"].append(
+            f"ИТОГ: ошибка через {elapsed:.1f}с" if is_error
+            else f"ИТОГ: {elapsed:.1f}с")
+        block = self._render_debug(dbg)
+        if is_error:
+            return f"{text}\n\n{block}"
+        # сначала урезаем ответ, чтобы дамп гарантированно влез в сообщение
+        return self._fit(text, max(500, ANSWER_LIMIT - len(block) - 100)) + "\n\n" + block
+
+    async def _ask(self, parts: list, ctx_key: str, key: str) -> str:
+        ctx_on = bool(self._get("ctx", False))
+        # без контекста запросы не хранятся на сервере
+        model, body = self._build_body(parts, ctx_key, store=ctx_on)
 
         dbg = ({"req": self._describe_body(body), "attempts": []}
                if self._debug_on() else None)
@@ -788,8 +826,8 @@ class Betonomeshalka(loader.Module):
             data = await self._post_and_poll(body, key, dbg)
         except GeminiError as exc:
             if dbg is not None:
-                dbg["attempts"].append(f"ИТОГ: ошибка через {time.monotonic() - t0:.1f}с")
-                raise GeminiError(f"{exc}\n\n{self._render_debug(dbg)}")
+                raise GeminiError(
+                    self._attach_debug(str(exc), dbg, t0, is_error=True)) from exc
             raise
 
         text = self._extract_text(data)
@@ -798,12 +836,7 @@ class Betonomeshalka(loader.Module):
         iid = data.get("id", "")
         if ctx_on and iid:
             self._set(f"ctx_{ctx_key}", f"{model}|{iid}")
-        if dbg is not None:
-            dbg["attempts"].append(f"ИТОГ: {time.monotonic() - t0:.1f}с")
-            block = self._render_debug(dbg)
-            # сначала урезаем ответ, чтобы дамп гарантированно влез в сообщение
-            text = self._fit(text, max(500, ANSWER_LIMIT - len(block) - 100)) + "\n\n" + block
-        return text
+        return self._attach_debug(text, dbg, t0)
 
     # ---------- helpers ----------
 
@@ -830,7 +863,14 @@ class Betonomeshalka(loader.Module):
                 return conv
             cut = int(len(text) * (room / max(1, len(conv)))) - 40
             text = text[:max(1, cut)]
-        return md_to_tg_html(text)[:room]
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if len(utils.escape_html(text[:mid])) <= room:
+                lo = mid
+            else:
+                hi = mid - 1
+        return utils.escape_html(text[:lo])
 
     @staticmethod
     def _mask(key: str) -> str:
@@ -882,7 +922,7 @@ class Betonomeshalka(loader.Module):
             "rich_message": {"markdown": md},
             "reply_parameters": {"message_id": message.id},
         }
-        thread = getattr(message, "message_thread_id", None)
+        thread = utils.get_topic(message)
         if thread:
             payload["message_thread_id"] = thread
         try:
@@ -892,7 +932,7 @@ class Betonomeshalka(loader.Module):
                     json=payload) as resp:
                 data = await resp.json()
         except Exception as exc:
-            return False, str(exc)
+            return False, str(exc).replace(token, "<token>")
         if isinstance(data, dict) and data.get("ok"):
             return True, uname or "бот"
         desc = (data or {}).get("description") if isinstance(data, dict) else ""
@@ -994,16 +1034,18 @@ class Betonomeshalka(loader.Module):
         (чужие сообщения в личке, нет прав на revoke в группе) — без этой проверки
         мы врать будем, что удалили.
         """
+        ids = sorted(ids)
         try:
             got = await self.client.get_messages(peer, ids=ids)
         except Exception:
             logger.exception("[betonomeshalka] delete verify failed")
             return []
         msgs = got if isinstance(got, (list, tuple)) else [got]
-        return [mid for mid, m in zip(sorted(ids), msgs) if m is not None]
+        return [mid for mid, m in zip(ids, msgs) if m is not None]
 
     async def _tool_delete(self, peer, ids, allowed, forbidden=()) -> str:
-        ids = [i for i in (self._as_id(x) for x in (ids or [])) if i is not None]
+        raw = ids if isinstance(ids, (list, tuple)) else []
+        ids = [i for i in (self._as_id(x) for x in raw) if i is not None]
         if not ids:
             return "отклонено: список id пуст"
         if len(ids) > MAX_AGENT_DELETE:
@@ -1074,7 +1116,7 @@ class Betonomeshalka(loader.Module):
         peer = getattr(message, "peer_id", None)
         if not isinstance(peer, PeerChannel):
             return None
-        base = f"https://t.me/c/{int(message.chat_id) - 1000000000000}/"
+        base = f"https://t.me/c/{int(peer.channel_id)}/"
         return lambda mid: f"{base}{int(mid)}"
 
     def _describe_calls(self, calls: list, link=None) -> str:
@@ -1093,21 +1135,26 @@ class Betonomeshalka(loader.Module):
                 a = {}
             name = c.get("name") or "?"
             if name == "delete_messages":
+                raw = a.get("message_ids")
+                raw_ids = raw if isinstance(raw, (list, tuple)) else []
                 ids = sorted(i for i in (Betonomeshalka._as_id(x)
-                                         for x in (a.get("message_ids") or []))
+                                         for x in raw_ids)
                              if i is not None)
                 lines.append(f"• удалить "
                              f"{', '.join(ref(i) for i in ids) or '—'}")
             elif name == "set_reaction":
+                emoji = utils.escape_html(str(a.get("emoji", "?")))
                 lines.append(
-                    f"• реакция {a.get('emoji', '?')} на "
+                    f"• реакция {emoji} на "
                     f"{ref(a.get('message_id'))}")
             elif name == "edit_message":
-                txt = " ".join(str(a.get("new_text", "")).split())[:80]
+                txt = utils.escape_html(
+                    " ".join(str(a.get("new_text", "")).split())[:80])
                 lines.append(
                     f"• отредактировать {ref(a.get('message_id'))}: {txt}")
             else:
-                lines.append(f"• {name} {a}")
+                lines.append(
+                    f"• {utils.escape_html(str(name))} {utils.escape_html(str(a))}")
         return "\n".join(lines)
 
     # ---------- агент-цикл ----------
@@ -1160,7 +1207,7 @@ class Betonomeshalka(loader.Module):
             try:
                 await message.respond(
                     "🔧 Gemini предлагает выполнить:\n"
-                    + utils.escape_html(desc)
+                    + desc
                     + "\n\n<i>Инлайн-бота нет: </i><code>.gconfirm</code>"
                       "<i> — выполнить, </i><code>.gcancel</code><i> — отмена"
                       f" (через {AGENT_TTL // 60} мин само отменится).</i>")
@@ -1190,33 +1237,21 @@ class Betonomeshalka(loader.Module):
     async def _ask_agent(self, message, parts: list, ctx_key: str, key: str,
                          win_text: str, by_id: dict) -> str:
         """Запрос с инструментами: requires_action → гейт → function_result → …"""
-        model = self._model()
-        body: dict = {
-            "model": model, "store": True, "tools": AGENT_TOOLS,
-            "input": [{"type": "text",
-                       "text": "Недавние сообщения (только их id доступны "
-                               "инструментам). ◄ — цель запроса, «связанные» = "
-                               f"соседи вокруг неё:\n{win_text or '— пусто —'}"}]
-                     + parts,
-        }
-        if model.lower() not in THINK_UNSUPPORTED:
-            body["generation_config"] = {"thinking_level": self._think()}
-        si = self._system_instruction()
-        sys_txt = f"{si}\n{AGENT_CAUTION}" if si else AGENT_CAUTION
-        body["system_instruction"] = sys_txt
         ctx_on = bool(self._get("ctx", False))
-        if ctx_on:
-            saved = self._get(f"ctx_{ctx_key}", "") or ""
-            m, _, prev = saved.partition("|")
-            if prev and m == model:
-                body["previous_interaction_id"] = prev
+        agent_input = [{"type": "text",
+                        "text": "Недавние сообщения (только их id доступны "
+                                "инструментам). ◄ — цель запроса, «связанные» = "
+                                f"соседи вокруг неё:\n{win_text or '— пусто —'}"}] + parts
+        model, body = self._build_body(
+            agent_input, ctx_key, store=True, tools=AGENT_TOOLS,
+            system_extra=AGENT_CAUTION)
 
         # служебная инфо о чате — только в лог: публичный debug-блок виден всем в чате
         logger.info(
             "[betonomeshalka] agent chat: peer=%s chat=%s msg=%s out=%s thread=%s",
             type(message.peer_id).__name__, message.chat_id, message.id,
             bool(getattr(message, "out", False)),
-            getattr(message, "message_thread_id", None))
+            utils.get_topic(message))
         dbg = None
         if self._debug_on():
             ids = sorted(by_id)
@@ -1242,17 +1277,20 @@ class Betonomeshalka(loader.Module):
                         break
                     asked_plain = True
                     actions.append("вызов не собрался — переспрашиваю без инструментов")
-                    body = {"model": model, "store": True, "system_instruction": sys_txt,
-                            "input": [{"type": "text", "text":
-                                       "Предыдущая попытка вызвать инструмент не дошла. "
-                                       "Одним предложением: что удалось и что нет."}]}
-                    if model.lower() not in THINK_UNSUPPORTED:
-                        body["generation_config"] = {"thinking_level": self._think()}
+                    _, body = self._build_body(
+                        [{"type": "text", "text":
+                          "Предыдущая попытка вызвать инструмент не дошла. "
+                          "Одним предложением: что удалось и что нет."}],
+                        store=True, system_extra=AGENT_CAUTION)
                     continue
                 approved = await self._await_approval(message, calls)
                 if approved is not True:
-                    return ("⏳ Не дождался подтверждения — ничего не выполнено."
-                            if approved is None else "❌ Отменено — ничего не выполнено.")
+                    if not actions:
+                        return ("⏳ Не дождался подтверждения — ничего не выполнено."
+                                if approved is None else "❌ Отменено — ничего не выполнено.")
+                    stop_msg = ("⏳ Не дождался подтверждения — следующий шаг отменён."
+                                if approved is None else "❌ Следующий шаг отменён.")
+                    break
                 results = []
                 for c in calls:
                     res = await self._run_tool(c, message.peer_id, by_id, (message.id,))
@@ -1260,21 +1298,18 @@ class Betonomeshalka(loader.Module):
                     results.append({"type": "function_result",
                                     "name": c.get("name", ""),
                                     "call_id": c.get("id", ""), "result": res})
-                body = {"model": model, "previous_interaction_id": data.get("id", ""),
-                        "input": results, "tools": AGENT_TOOLS, "store": True,
-                        # последующие раунды тоже должны знать про границы окна
-                        "system_instruction": sys_txt}
-                if model.lower() not in THINK_UNSUPPORTED:
-                    body["generation_config"] = {"thinking_level": self._think()}
+                # последующие раунды тоже должны знать про границы окна
+                _, body = self._build_body(
+                    results, store=True, tools=AGENT_TOOLS,
+                    system_extra=AGENT_CAUTION, prev_id=data.get("id", ""))
                 if dbg is not None:
                     dbg["attempts"].append("→ " + self._describe_body(body))
             else:
                 actions.append("⚠️ достиг лимита раундов, дальше не действовал")
         except GeminiError as exc:
             if dbg is not None:
-                dbg["attempts"].append(
-                    f"ИТОГ: ошибка через {time.monotonic() - t0:.1f}с")
-                raise GeminiError(f"{exc}\n\n{self._render_debug(dbg)}") from exc
+                raise GeminiError(
+                    self._attach_debug(str(exc), dbg, t0, is_error=True)) from exc
             raise
 
         # stop_msg — когда цикл вышел досрочно (вызов не собрался); текста тогда нет
@@ -1289,11 +1324,7 @@ class Betonomeshalka(loader.Module):
                 f"🔧 {a}" for a in actions)
         if not text:
             raise GeminiError("Gemini вернул пустой ответ (возможно, сработал фильтр)")
-        if dbg is not None:
-            dbg["attempts"].append(f"ИТОГ: {time.monotonic() - t0:.1f}с")
-            block = self._render_debug(dbg)
-            text = self._fit(text, max(500, ANSWER_LIMIT - len(block) - 100)) + "\n\n" + block
-        return text
+        return self._attach_debug(text, dbg, t0)
 
     # ---------- commands ----------
 
@@ -1329,7 +1360,7 @@ class Betonomeshalka(loader.Module):
         has_media = self._media_kind(message) is not None
         status_box = {}
 
-        async def show(text):
+        async def show(text) -> bool:
             """Статус/ответ. Правим своё сообщение; если правка невозможна (команда
             отправлена от имени канала, сообщение удалено, нет прав на edit) —
             заводим ОДНО отдельное сообщение и правим дальше его, а не плодим дубли.
@@ -1338,37 +1369,40 @@ class Betonomeshalka(loader.Module):
             if box is not None:
                 try:
                     await box.edit(text)
+                    return True
                 except Exception:
                     logger.exception("[betonomeshalka] show: edit box failed")
                     status_box.pop("m")
-                    await _send_box(text)
-                return
+                    return await _send_box(text)
             if not has_media and status_box.get("edit_ok", True) \
                     and getattr(message, "out", False):
                 try:
                     await message.edit(text)
-                    return
+                    return True
                 except Exception as exc:
                     # удалённое/не моё/нет прав — пробуем один раз и больше не лезем
                     logger.warning("[betonomeshalka] show: edit команды недоступна: %s", exc)
                     status_box["edit_ok"] = False
-            await _send_box(text)
+            return await _send_box(text)
 
-        async def _send_box(text):
-            # в форумах без топия ответ уедет в General
-            thread = getattr(message, "message_thread_id", None)
+        async def _send_box(text) -> bool:
+            # в форумах без топика ответ уедет в General
+            thread = utils.get_topic(message)
             kw = {"parse_mode": "HTML"}
-            if thread:
-                kw["message_thread_id"] = thread
             try:
                 status_box["m"] = await self.client.send_message(
                     message.peer_id, text, reply_to=message.id, **kw)
+                return True
             except Exception:
                 try:
+                    if thread:
+                        kw["reply_to"] = thread
                     status_box["m"] = await self.client.send_message(
                         message.peer_id, text, **kw)
+                    return True
                 except Exception:
                     logger.exception("[betonomeshalka] show: send failed")
+                    return False
 
         parts = []
         kind = self._media_kind(album[0]) if album else None
@@ -1439,7 +1473,7 @@ class Betonomeshalka(loader.Module):
         head = f"<b>{utils.escape_html(q_disp)}</b>\n{SEP}\n"
         # контекст на ТРЕД (топик форума), а не только на чат: иначе в супергруппе
         # с темами все топики делят один chat_id и смешивают диалоги.
-        thread = getattr(message, "message_thread_id", None)
+        thread = utils.get_topic(message)
         ctx_key = f"{message.chat_id}_{thread}" if thread else str(message.chat_id)
         agent_on = bool(self._get("agent", False))
         win_text, by_id = ("", {})
@@ -1471,12 +1505,14 @@ class Betonomeshalka(loader.Module):
                 return
             logger.warning("[betonomeshalka] rich-доставка не удалась: %s", info)
         prefix = head + f"🤖 <b>{m_esc}</b> — ответ:\n"
+        ok = False
         try:
-            await show(prefix + self._fit_converted(answer, prefix))
+            ok = await show(prefix + self._fit_converted(answer, prefix))
         except Exception:
+            logger.exception("[betonomeshalka] show answer failed")
+        if not ok:
             # MessageTooLongError и пр. — аварийно показываем чистый урезанный текст,
             # чтобы сообщение не осталось висеть на «⏳ думает…».
-            logger.exception("[betonomeshalka] show answer failed")
             await show(prefix + utils.escape_html(answer[:3500]))
 
     @loader.command(
@@ -1673,7 +1709,7 @@ class Betonomeshalka(loader.Module):
     )
     async def gclear(self, message):
         """Reset per-chat context"""
-        thread = getattr(message, "message_thread_id", None)
+        thread = utils.get_topic(message)
         ctx_key = f"{message.chat_id}_{thread}" if thread else str(message.chat_id)
         self._set(f"ctx_{ctx_key}", "")
         await utils.answer(message, "🧹 Контекст сброшен.")
