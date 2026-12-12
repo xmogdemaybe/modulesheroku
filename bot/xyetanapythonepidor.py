@@ -76,6 +76,7 @@
 # Логи — в терминал, в чат уходят только ответы и ошибки.
 
 import base64
+import contextlib
 import hashlib
 import html
 import json
@@ -342,7 +343,11 @@ def md_to_tg_html(text: str) -> str:
     text = re.sub(r"\$\$(.+?)\$\$", lambda m: latex_to_text(m.group(1)), text, flags=re.S)
     text = re.sub(r"\$([^$\n]+?)\$", lambda m: latex_to_text(m.group(1)), text)
     text = html.escape(text, quote=False)
-    text = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", r'<a href="\2">\1</a>', text)
+    text = re.sub(
+        r"\[([^\]]+)\]\((https?://[^\s)]+)\)",
+        lambda m: f'<a href="{m.group(2).replace(chr(34), "&quot;")}">{m.group(1)}</a>',
+        text,
+    )
     text = re.sub(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t#]*$", r"<b>\1</b>", text)
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.S)
     text = re.sub(r"__(.+?)__", r"<b>\1</b>", text, flags=re.S)
@@ -404,6 +409,15 @@ def apply_proxy(cfg: dict):
     # requests (запросы к Gemini) берёт прокси из env, telebot — из apihelper
     os.environ["HTTPS_PROXY"] = proxy
     os.environ["HTTP_PROXY"] = proxy
+    # локальные бэкенды (LM Studio / koboldcpp) не должны уходить во внешний прокси
+    existing = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    items = [s.strip() for s in existing.split(",") if s.strip()]
+    for host in ("localhost", "127.0.0.1", "::1"):
+        if host not in items:
+            items.append(host)
+    no_proxy = ",".join(items)
+    os.environ["NO_PROXY"] = no_proxy
+    os.environ["no_proxy"] = no_proxy
     telebot.apihelper.proxy = {"https": proxy, "http": proxy}
     logger.info("proxy: %s", proxy)
 
@@ -412,10 +426,15 @@ def apply_proxy(cfg: dict):
 # Соединение на каждую операцию: хендлеры telebot работают в разных потоках,
 # а sqlite-коннекцию между потоками таскать нельзя (check_same_thread).
 
-def db() -> sqlite3.Connection:
+@contextlib.contextmanager
+def db():
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def db_init():
@@ -578,11 +597,18 @@ def compact_history(chat_id: int, user: dict, user_id: int) -> tuple:
         return False, ("память Gemini хранится у Google — бот её не сжимает. "
                        "Сброс: /clear")
     rows = local_history_get(chat_id, user_id)
-    transcript = "\n".join(
+    prev_summary = (local_summary_get(chat_id, user_id) or "").strip()
+    lines = [
         f"{'Юзер' if role == 'user' else 'Бот'}: {text}"
-        for role, text, _ in rows if (text or "").strip())
-    if not transcript.strip():
+        for role, text, _ in rows if (text or "").strip()
+    ]
+    if not lines:
         return False, "история пуста — сжимать нечего"
+    parts_tr = []
+    if prev_summary:
+        parts_tr.append(f"Предыдущий конспект:\n{prev_summary}\n")
+    parts_tr.extend(lines)
+    transcript = "\n".join(parts_tr)
     # саммаризация тем же бэкендом, но с ctx=0: иначе конспект попал бы сам в себя
     summary, _ = ask_local(be, [{"type": "text",
                                  "text": COMPACT_PROMPT + transcript[:24_000]}],
@@ -823,7 +849,20 @@ def _poll_interaction(key: str, iid: str, status: str, data: dict, timeout: int)
         waited += 3 if timeout > 60 else 2
         r = requests.get(f"{API_BASE}/interactions/{iid}",
                          headers={"x-goog-api-key": key}, timeout=REQUEST_TIMEOUT)
-        data = _as_dict(r.json())
+        try:
+            body = _as_dict(r.json())
+        except ValueError:
+            body = {}
+        if r.status_code != 200:
+            kind, msg = classify_error(r.status_code, body)
+            if kind == "transient":
+                msg += "\n\n⚠️ Модель перегружена/лимит — попробуй позже или смени: /model <имя>."
+            err = GeminiError(msg)
+            err.kind = kind
+            raise err
+        if not body:
+            continue
+        data = body
         status = data.get("status", status)
     return data
 
@@ -890,7 +929,14 @@ def test_key(key: str, model: str = "") -> tuple:
     data = _as_dict(data)
     if resp.status_code != 200:
         return classify_error(resp.status_code, data)
-    data = _poll_interaction(key, data.get("id", ""), data.get("status", ""), data, TEST_POLL_TIMEOUT)
+    try:
+        data = _poll_interaction(key, data.get("id", ""), data.get("status", ""), data, TEST_POLL_TIMEOUT)
+    except requests.RequestException as exc:
+        return "network", f"{type(exc).__name__}: {exc}"
+    except GeminiError as exc:
+        msg = str(exc)
+        kind = getattr(exc, "kind", "") or ("transient" if is_transient_msg(msg) else "other")
+        return kind, msg
     if data.get("status", "") == "failed":
         errors = data.get("errors") or []
         msg = (errors[0].get("message") if errors and isinstance(errors[0], dict) else "") \
@@ -952,7 +998,10 @@ def _gemini_request(key: str, headers: dict, body: dict, model: str,
 
     iid = data.get("id", "")
     status0 = data.get("status", "")
-    data = _poll_interaction(key, iid, status0, data, POLL_TIMEOUT)
+    try:
+        data = _poll_interaction(key, iid, status0, data, POLL_TIMEOUT)
+    except requests.RequestException as exc:
+        raise GeminiError(f"сетевая ошибка при опросе Gemini: {type(exc).__name__}: {exc}")
     text = _check_status(data)
     if dbg is not None:
         usage = data.get("usage") or data.get("usage_metadata") or {}
@@ -1151,10 +1200,11 @@ def ask_local(backend: str, parts: list, user: dict, chat_id: int, on_stage=None
     content, err = gemini_parts_to_openai(parts)
     if err:
         raise GeminiError(err)
+    model_meta = None
     if backend == "lmstudio":
         # целимся в реально загруженную модель, иначе LM Studio авто-загрузит
         # дефолтную из конфига и словит OOM
-        model_id, merr = lmstudio_chat_model(cfg_get("lmstudio_model") or "")
+        model_id, model_meta, merr = lmstudio_chat_model(cfg_get("lmstudio_model") or "")
         if merr:
             raise GeminiError(merr)
     else:
@@ -1188,7 +1238,7 @@ def ask_local(backend: str, parts: list, user: dict, chat_id: int, on_stage=None
                     {"type": "text", "text": prev_text},
                 ]
             messages.append(entry)
-        budget = history_budget(backend, model_id)
+        budget = history_budget(backend, model_id, model_meta=model_meta)
     messages.append({"role": "user", "content": content})
 
     stream = cfg_get("local_stream")
@@ -1201,12 +1251,13 @@ def ask_local(backend: str, parts: list, user: dict, chat_id: int, on_stage=None
         raise GeminiError(
             f"не достучаться до {LOCAL_BACKENDS.get(backend, backend)} ({url}): "
             f"{type(exc).__name__}: {exc}\nСервер запущен и адрес верный?")
-    if resp.status_code != 200:
-        raise GeminiError(f"{backend} вернул HTTP {resp.status_code}: {(resp.text or '')[:300]}")
-    if stream:
-        text, used = _local_chat_stream(backend, resp, on_stage)
-    else:
-        text, used = _local_chat_blocking(backend, resp)
+    with resp:
+        if resp.status_code != 200:
+            raise GeminiError(f"{backend} вернул HTTP {resp.status_code}: {(resp.text or '')[:300]}")
+        if stream:
+            text, used = _local_chat_stream(backend, resp, on_stage)
+        else:
+            text, used = _local_chat_blocking(backend, resp)
     if ctx_on:
         local_history_add(chat_id, uid, "user", turn_text, turn_media, budget[0], budget[1])
         local_history_add(chat_id, uid, "assistant", text[:LOCAL_CTX_ANSWER], "",
@@ -1348,7 +1399,7 @@ def lms_unload(key: str) -> tuple:
 def lmstudio_chat_model(prefer: str = "") -> tuple:
     """Какая модель СЕЙЧАС загружена в LM Studio и пригодна для чата.
 
-    Возвращает (model_key, error). LM Studio АВТОМАТИЧЕСКИ грузит модель, если в
+    Возвращает (model_key, model_meta, error). LM Studio АВТОМАТИЧЕСКИ грузит модель, если в
     /v1/chat/completions попросить незагруженную, — отсюда OOM, когда бот слал дефолт
     из конфига вместо реально загруженной модели. Поэтому всегда целимся в уже
     загруженную (llm/vlm, не embeddings); если ничего не загружено — ошибка, а не
@@ -1358,19 +1409,21 @@ def lmstudio_chat_model(prefer: str = "") -> tuple:
         models = lms_list_models()
     except GeminiError:
         # не смогли спросить состояние — падаем на конфиг (прежнее поведение)
-        return (prefer or local_model_id("lmstudio")), None
-    loaded = [m.get("id") for m in models
+        return (prefer or local_model_id("lmstudio")), {}, None
+    loaded = [m for m in models
               if m.get("state") == "loaded" and m.get("type") in ("llm", "vlm") and m.get("id")]
-    if prefer and prefer in loaded:
-        return prefer, None
+    if prefer:
+        for m in loaded:
+            if m.get("id") == prefer:
+                return prefer, m, None
     if loaded:
-        return loaded[0], None
-    return None, ("в LM Studio сейчас не загружено ни одной чат-модели — а автозагрузка "
-                  "может съесть всю память. Загрузи сам: <code>/lmsload &lt;номер&gt;</code> "
-                  "(список: <code>/lmsmodels</code>) или кнопкой в LM Studio.")
+        return loaded[0].get("id"), loaded[0], None
+    return None, None, ("в LM Studio сейчас не загружено ни одной чат-модели — а автозагрузка "
+                        "может съесть всю память. Загрузи сам: <code>/lmsload &lt;номер&gt;</code> "
+                        "(список: <code>/lmsmodels</code>) или кнопкой в LM Studio.")
 
 
-def context_length_for(backend: str, model_id: str):
+def context_length_for(backend: str, model_id: str, model_meta: dict = None):
     """Длина контекста модели в токенах или None, если узнать не удалось.
 
     Приоритет: явный оверрайд в config.json ({backend}_context) → у LM Studio
@@ -1384,6 +1437,12 @@ def context_length_for(backend: str, model_id: str):
         except (TypeError, ValueError):
             logger.warning("bad %s_context override: %r", backend, override)
     if backend == "lmstudio":
+        if model_meta is not None:
+            ctx = model_meta.get("loadedContextLength") or model_meta.get("maxContextLength")
+            try:
+                return int(ctx) if ctx else None
+            except (ValueError, TypeError):
+                return None
         try:
             for m in lms_list_models():
                 if m.get("id") == model_id and m.get("state") == "loaded":
@@ -1395,14 +1454,14 @@ def context_length_for(backend: str, model_id: str):
     return None
 
 
-def history_budget(backend: str, model_id: str) -> tuple:
+def history_budget(backend: str, model_id: str, model_meta: dict = None) -> tuple:
     """(max_chars, max_turns) для окна истории под текущую модель.
 
     Если контекст неизвестен — прежние жёсткие LOCAL_CTX_*. Если известен, держим
     под историю CTX_HISTORY_FRACTION контекста (остальное — system, текущий запрос,
     ответ и запас), в символах через грубую оценку CHARS_PER_TOKEN.
     """
-    ctx = context_length_for(backend, model_id)
+    ctx = context_length_for(backend, model_id, model_meta=model_meta)
     if not ctx:
         return LOCAL_CTX_CHARS, LOCAL_CTX_TURNS
     tokens = max(512, int(ctx * CTX_HISTORY_FRACTION))
@@ -1519,7 +1578,10 @@ def build_media_parts(bot, msg) -> tuple:
 def fit(text: str, limit: int = ANSWER_LIMIT) -> str:
     if len(text) <= limit:
         return text
-    return text[:limit] + f"\n…(обрезано, всего {len(text)} симв.)"
+    suffix = f"\n…(обрезано, всего {len(text)} симв.)"
+    if limit <= len(suffix):
+        return text[:max(0, limit)]
+    return text[:limit - len(suffix)] + suffix
 
 
 def split_answer(answer: str, limit: int) -> list:
@@ -1545,7 +1607,9 @@ def parse_command(text: str) -> tuple:
     text = (text or "").strip()
     if not text.startswith("/"):
         return "", text
-    head, _, rest = text.partition(" ")
+    parts = text.split(None, 1)
+    head = parts[0]
+    rest = parts[1] if len(parts) > 1 else ""
     cmd = head[1:].split("@")[0].lower()
     return cmd, rest.strip()
 
@@ -1648,6 +1712,8 @@ def create_bot(token: str) -> telebot.TeleBot:
         авторизация прошла и ключ валиден. Отклоняем только реально невалидный ключ
         (401/403/API key not valid) и когда до Gemini вовсе не достучаться (гео/прокси).
         """
+        if not message.from_user:
+            return
         uid = message.from_user.id
         model = model_for(get_user(uid))
         status = bot.reply_to(message, f"🔑 Проверяю ключ тест-запросом к Gemini (<code>{esc(model)}</code>)…")
@@ -1763,6 +1829,8 @@ def create_bot(token: str) -> telebot.TeleBot:
                               message.chat.id, status.message_id)
 
     def handle_command(message, cmd, args):
+        if not message.from_user:
+            return
         uid = message.from_user.id
         user = get_user(uid)
 
@@ -1998,13 +2066,13 @@ def create_bot(token: str) -> telebot.TeleBot:
         status_msg = bot.send_message(chat_id, initial_status, **reply_kwargs(trigger))
         shown = initial_status
 
-        def set_status(text):
+        def set_status(text, **kw):
             nonlocal shown
             # на «такой же текст» Telegram отвечает 400 message is not modified,
             # а на чисто текстовом запросе стартовый статус и есть «обрабатываю запрос…»
             if text == shown:
                 return
-            bot.edit_message_text(text, chat_id, status_msg.message_id)
+            bot.edit_message_text(text, chat_id, status_msg.message_id, **kw)
             shown = text
 
         parts = []
@@ -2034,7 +2102,10 @@ def create_bot(token: str) -> telebot.TeleBot:
                 return
             last_edit[0] = now
             suffix = f" ({tokens} ток.)" if tokens else "…"
-            set_status(f"✍️ <i>{esc(label)} генерирует{suffix}</i>")
+            try:
+                set_status(f"✍️ <i>{esc(label)} генерирует{suffix}</i>")
+            except Exception:
+                logger.debug("on_stage set_status failed", exc_info=True)
 
         try:
             answer, used = dispatch_ask(parts, user, chat_id, on_stage=on_stage)
@@ -2064,9 +2135,25 @@ def create_bot(token: str) -> telebot.TeleBot:
                 except Exception:
                     pass
                 return
+        def _is_html_err(exc) -> bool:
+            s = str(exc).lower()
+            return ("can't parse" in s or "parse entities" in s
+                    or "unsupported start tag" in s or "unexpected end tag" in s)
+
         header = f"🤖 <b>{esc(used)}</b>\n"
         pieces = split_answer(answer, TG_MSG_LIMIT - len(header) - 60)
-        set_status(header + pieces[0])
+        plain_mode = False
+        try:
+            set_status(header + pieces[0])
+        except Exception as exc:
+            if not _is_html_err(exc):
+                raise
+            logger.warning("HTML parse error, фолбэк plain-text: %s", exc)
+            plain_header = f"🤖 {used}\n"
+            chunk_lim = TG_MSG_LIMIT - len(plain_header) - 60
+            pieces = [answer[i:i + chunk_lim] for i in range(0, len(answer), chunk_lim)] or [""]
+            set_status(plain_header + pieces[0], parse_mode="")
+            plain_mode = True
         # длинный ответ не режем, а досылаем продолжением цепочкой реплаев
         prev_id = status_msg.message_id
         thread = getattr(trigger, "message_thread_id", None)
@@ -2076,8 +2163,22 @@ def create_bot(token: str) -> telebot.TeleBot:
             kw = {"reply_parameters": telebot.types.ReplyParameters(message_id=prev_id)}
             if thread:
                 kw["message_thread_id"] = thread
-            sent = bot.send_message(
-                chat_id, f"↪️ <i>продолжение {i}/{total}</i>\n{extra}", **kw)
+            if plain_mode:
+                sent = bot.send_message(
+                    chat_id, f"↪️ продолжение {i}/{total}\n{extra}", parse_mode="", **kw)
+            else:
+                try:
+                    sent = bot.send_message(
+                        chat_id, f"↪️ <i>продолжение {i}/{total}</i>\n{extra}", **kw)
+                except Exception as exc:
+                    if not _is_html_err(exc):
+                        raise
+                    logger.warning("HTML parse error на части %s/%s, фолбэк plain-text: %s",
+                                   i, total, exc)
+                    sent = bot.send_message(
+                        chat_id,
+                        f"↪️ продолжение {i}/{total}\n{html.unescape(re.sub(r'<[^>]+>', '', extra))}",
+                        parse_mode="", **kw)
             prev_id = sent.message_id
 
     def handle_group(msgs):
@@ -2123,6 +2224,7 @@ def create_bot(token: str) -> telebot.TeleBot:
             if old:
                 old.cancel()
             timer = threading.Timer(ALBUM_WAIT, flush_album, args=(mgid,))
+            timer.daemon = True
             album_timers[mgid] = timer
             timer.start()
 
