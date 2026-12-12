@@ -26,6 +26,7 @@
 #   .fumoschedule on|off         use Telegram scheduled messages for autoposting
 #   .fumotime 07:00|off          wall-clock publish time for scheduled posts (local)
 #   .fumonum [N]                 post counter (#N in caption); set your own number
+#   .fumopriority [source|off]   prefer one source in mix (weighted random)
 #   .fumotest [source] [count]   post fumo now (optionally from one source)
 #   .fumoreset                   clear sent-images history (settings are kept)
 #   .fumostatus                  show all settings + enabled sources
@@ -34,14 +35,17 @@
 # Caption placeholders: {source} {post} {url} {tags} {id} {num} {date} {time}
 
 import asyncio
+import hashlib
 import html
 import json
 import logging
 import os
 import random
+import re
 import shutil
 import tempfile
 import time
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from typing import Any, Optional
@@ -65,7 +69,9 @@ from .. import loader, utils
 
 logger = logging.getLogger(__name__)
 
-MAX_HISTORY = 400
+MAX_HISTORY = 2500
+PAGE_BOUNDS_TTL = 6 * 3600
+PRIORITY_WEIGHT = 5
 MAX_IMAGE_SIZE = 20 * 1024 * 1024
 MAX_VIDEO_SIZE = 50 * 1024 * 1024
 MIN_INTERVAL = 60
@@ -103,6 +109,11 @@ SOURCE_MAP = {
     "konachan": "_src_konachan",
     "reddit": "_src_reddit",
 }
+_PLACEHOLDER_RE = re.compile(r"\{(?:source|post|url|tags|id|num|date|time)\}")
+
+
+class _NonRetryableDownloadError(RuntimeError):
+    """Ошибка скачивания, которую бессмысленно повторять."""
 
 
 @loader.tds
@@ -117,10 +128,12 @@ class FumoQoder(loader.Module):
         self._session: Optional[aiohttp.ClientSession] = None
         self._stopping = False
         self._inflight: set = set()
+        self._inflight_hashes: set = set()
+        self._page_bounds: dict = {}
         self._source_status: dict = {}
         # On a fresh install last_post_ts is 0; anchor to now so enabling autopost
         # doesn't instantly fire a post before the user has set a target.
-        last_ts = self._get("last_post_ts", 0.0) or time.time()
+        last_ts = self._state_get("last_post_ts", 0.0) or time.time()
         if self._get("schedule_mode", False):
             # Check Telegram's real queue on the first tick (it won't double-post:
             # _tick_schedule no-ops while a future post is already queued).
@@ -134,6 +147,7 @@ class FumoQoder(loader.Module):
         task = getattr(self, "_task", None)
         if task:
             task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         session = getattr(self, "_session", None)
         if session:
             await session.close()
@@ -145,6 +159,33 @@ class FumoQoder(loader.Module):
 
     def _set(self, key: str, value: Any):
         self.db.set(self.strings["name"], key, value)
+
+    def _seen_data(self) -> tuple[list, list]:
+        seen = self._get("seen", None)
+        # Мигрируем legacy-ключ только при отсутствии seen, чтобы пустой seen не откатывался.
+        if seen is None:
+            legacy = list(dict.fromkeys(i for i in (self._get("history", []) or []) if i))
+            return legacy[-MAX_HISTORY:], []
+        if not isinstance(seen, dict):
+            return [], []
+        ids = list(dict.fromkeys(i for i in (seen.get("ids") or []) if i))[-MAX_HISTORY:]
+        hashes = list(dict.fromkeys(h for h in (seen.get("md5") or []) if h))[-MAX_HISTORY:]
+        return ids, hashes
+
+    def _post_state(self) -> dict:
+        raw = self._get("post_state", None)
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def _state_get(self, key: str, default: Any = None) -> Any:
+        state = self._post_state()
+        if key in state:
+            return state[key]
+        return self._get(key, default)
+
+    def _state_update(self, **updates):
+        state = self._post_state()
+        state.update(updates)
+        self._set("post_state", state)
 
     # ---------- http ----------
 
@@ -185,10 +226,14 @@ class FumoQoder(loader.Module):
     # ---------- pagination helpers ----------
 
     @staticmethod
-    def _page_candidates(rand_max: int, first: int) -> list:
-        """Random page for variety, then the first page as a guaranteed fallback."""
-        rnd = random.randint(first, rand_max)
-        return [rnd, first] if rnd != first else [first]
+    def _pick_pages(first: int, last: int, limit: int = 4) -> list:
+        """Случайные уникальные страницы и первая страница в конце как fallback."""
+        if last <= first:
+            return [first]
+        others = list(range(first + 1, last + 1))
+        pages = random.sample(others, min(limit - 1, len(others)))
+        pages.append(first)
+        return pages
 
     async def _dapi(self, url: str, tags: str, pid: int) -> list:
         params = {
@@ -206,11 +251,55 @@ class FumoQoder(loader.Module):
 
     # ---------- sources (each returns canonical post dicts) ----------
 
-    async def _src_safebooru(self) -> list:
+    async def _src_safebooru(self, is_eligible=None, need: int = 15) -> list:
         tags = self._booru_tags("safebooru")
-        for pid in self._page_candidates(5, 0):
-            posts = []
-            for p in await self._dapi("https://safebooru.org/index.php", tags, pid):
+        check = is_eligible or (lambda _: True)
+        bounds = getattr(self, "_page_bounds", None)
+        if bounds is None:
+            self._page_bounds = bounds = {}
+        cache_key = ("safebooru", tags)
+        max_pid, exp = bounds.get(cache_key, (None, 0.0))
+        now = time.time()
+        if max_pid is None or now >= exp:
+            max_pid = 20
+            probe_ok = False
+            try:
+                session = await self._http()
+                async with session.get(
+                    "https://safebooru.org/index.php",
+                    params={
+                        "page": "dapi", "s": "post", "q": "index",
+                        "limit": "1", "pid": "0", "tags": tags,
+                    },
+                ) as resp:
+                    resp.raise_for_status()
+                    text = await resp.text()
+                m = re.search(r'count="(\d+)"', text)
+                if m:
+                    total = int(m.group(1))
+                    max_pid = min(100, max(0, (total - 1) // 100))
+                    probe_ok = True
+            except Exception as exc:
+                logger.warning("[FumoQoder] safebooru count probe failed: %r", exc)
+            exp = now + (PAGE_BOUNDS_TTL if probe_ok else 300)
+            bounds[cache_key] = (max_pid, exp)
+
+        collected, seen_ids = [], set()
+        eligible_count = 0
+        for pid in self._pick_pages(0, max_pid, 4):
+            if pid > max_pid:
+                continue
+            raw = await self._dapi("https://safebooru.org/index.php", tags, pid)
+            if not raw:
+                max_pid = max(0, min(max_pid, pid - 1))
+                bounds[cache_key] = (max_pid, exp)
+                continue
+            for p in raw:
+                if not isinstance(p, dict):
+                    continue
+                raw_id = p.get("id")
+                if raw_id in (None, ""):
+                    continue
                 url = p.get("file_url") or ""
                 if url.startswith("//"):
                     url = "https:" + url
@@ -218,31 +307,67 @@ class FumoQoder(loader.Module):
                     url = "https://safebooru.org" + url
                 if not url and p.get("directory") and p.get("image"):
                     url = f"https://safebooru.org/images/{p['directory']}/{p['image']}"
-                if url:
-                    posts.append({
-                        "id": f"sb_{p.get('id')}", "url": url, "src": "Safebooru",
-                        "post_url": f"https://safebooru.org/index.php?page=post&s=view&id={p.get('id')}",
-                        "tags": tags,
-                    })
-            if posts:
-                return posts
-        return []
+                if not url:
+                    continue
+                pid_str = f"sb_{raw_id}"
+                if pid_str in seen_ids:
+                    continue
+                seen_ids.add(pid_str)
+                post = {
+                    "id": pid_str, "url": url, "src": "Safebooru", "src_key": "safebooru",
+                    "post_url": f"https://safebooru.org/index.php?page=post&s=view&id={raw_id}",
+                    "tags": " ".join(html.unescape(p.get("tags") or "").split()[:8]),
+                    "width": p.get("width"), "height": p.get("height"),
+                }
+                md5 = (p.get("hash") or "").strip().lower()
+                if md5:
+                    post["md5"] = md5
+                collected.append(post)
+                if check(post):
+                    eligible_count += 1
+            if eligible_count >= need:
+                break
+        return collected
 
-    async def _src_konachan(self) -> list:
+    async def _src_konachan(self, is_eligible=None, need: int = 15) -> list:
         # konachan.net = safe-only mirror, konachan.com = R-18 (filtered by rating).
         domain = self._get("konachan_domain", "konachan.net") or "konachan.net"
         tags = self._tags_for("konachan")
         if domain != "konachan.net":
             tags = f"{tags} rating:safe".strip()
         excluded = {t.lstrip("-").lower() for t in self._exclude().split() if t.lstrip("-")}
-        for page in self._page_candidates(3, 1):
-            posts = []
-            for p in await self._moebooru(f"https://{domain}/post.json", tags, page):
+        check = is_eligible or (lambda _: True)
+        bounds = getattr(self, "_page_bounds", None)
+        if bounds is None:
+            self._page_bounds = bounds = {}
+        cache_key = ("konachan", domain, tags)
+        max_page, exp = bounds.get(cache_key, (None, 0.0))
+        now = time.time()
+        if max_page is None or now >= exp:
+            max_page = 15
+            exp = now + PAGE_BOUNDS_TTL
+            bounds[cache_key] = (max_page, exp)
+
+        collected, seen_ids = [], set()
+        eligible_count = 0
+        for page in self._pick_pages(1, max_page, 4):
+            if page > max_page:
+                continue
+            raw = await self._moebooru(f"https://{domain}/post.json", tags, page)
+            if not raw:
+                max_page = max(1, min(max_page, page - 1))
+                bounds[cache_key] = (max_page, exp)
+                continue
+            for p in raw:
                 if not isinstance(p, dict) or not p.get("file_url"):
+                    continue
+                raw_id = p.get("id")
+                if raw_id in (None, ""):
                     continue
                 if domain != "konachan.net" and p.get("rating") != "s":
                     continue
-                post_tags = {t.lower() for t in (p.get("tags") or "").split()}
+                post_tags_list = html.unescape(p.get("tags") or "").split()
+                post_tags = {t.lower() for t in post_tags_list}
                 if excluded.intersection(post_tags):
                     continue
                 url = p["file_url"]
@@ -250,14 +375,25 @@ class FumoQoder(loader.Module):
                     url = "https:" + url
                 elif url.startswith("/"):
                     url = f"https://{domain}" + url
-                posts.append({
-                    "id": f"kn_{p.get('id')}", "url": url, "src": "Konachan",
-                    "post_url": f"https://{domain}/post/show/{p.get('id')}",
-                    "tags": tags,
-                })
-            if posts:
-                return posts
-        return []
+                pid_str = f"kn_{raw_id}"
+                if pid_str in seen_ids:
+                    continue
+                seen_ids.add(pid_str)
+                post = {
+                    "id": pid_str, "url": url, "src": "Konachan", "src_key": "konachan",
+                    "post_url": f"https://{domain}/post/show/{raw_id}",
+                    "tags": " ".join(post_tags_list[:8]),
+                    "width": p.get("width"), "height": p.get("height"),
+                }
+                md5 = (p.get("md5") or "").strip().lower()
+                if md5:
+                    post["md5"] = md5
+                collected.append(post)
+                if check(post):
+                    eligible_count += 1
+            if eligible_count >= need:
+                break
+        return collected
 
     def _reddit_parse(self, items: list, sub: str) -> list:
         """Общий разбор записей Reddit из Arctic Shift / PullPush."""
@@ -265,6 +401,9 @@ class FumoQoder(loader.Module):
         posts = []
         for d in items:
             if not isinstance(d, dict):
+                continue
+            raw_id = d.get("id")
+            if raw_id in (None, ""):
                 continue
             # Never leak 18+ posts: the module is safe-only by design, and the user
             # can point .fumosub at any subreddit.
@@ -300,7 +439,7 @@ class FumoQoder(loader.Module):
                 if media == "videos" and not is_video:
                     continue
                 item = {
-                    "id": f"rd_{d.get('id')}{suffix}", "url": img, "src": "Reddit",
+                    "id": f"rd_{raw_id}{suffix}", "url": img, "src": "Reddit", "src_key": "reddit",
                     "post_url": "https://reddit.com" + (d.get("permalink") or ""),
                     "tags": f"r/{sub}",
                 }
@@ -313,7 +452,7 @@ class FumoQoder(loader.Module):
                 posts.append(item)
         return posts
 
-    async def _src_reddit_arctic(self, sub: str) -> list:
+    async def _src_reddit_arctic(self, sub: str, is_eligible=None, need: int = 4) -> list:
         """Arctic Shift (arctic-shift.photon-reddit.com): a third-party Reddit archive.
 
         Reddit blocks its own listing endpoints (.json/.rss/old) by IP reputation in
@@ -321,6 +460,7 @@ class FumoQoder(loader.Module):
         (i.redd.it) is not blocked at all — so listing via archive + download via
         CDN works where direct Reddit does not. Data is newest-first, slightly delayed.
         """
+        check = is_eligible or (lambda _: True)
         params = {"subreddit": sub, "limit": "100", "sort": "desc"}
         now = int(time.time())
         params["before"] = str(random.randint(now - 2 * 365 * 24 * 3600, now))
@@ -331,25 +471,34 @@ class FumoQoder(loader.Module):
         )
         items = payload.get("data", []) if isinstance(payload, dict) else []
         posts = self._reddit_parse(items, sub)
-        history = set(self._get("history", []) or [])
-        if any(p["id"] not in history for p in posts):
+        if sum(1 for p in posts if check(p)) >= need:
             return posts
         params.pop("before")
-        payload = await self._json(
-            "https://arctic-shift.photon-reddit.com/api/posts/search",
-            params,
-            headers={"User-Agent": USER_AGENT},
-        )
+        try:
+            payload = await self._json(
+                "https://arctic-shift.photon-reddit.com/api/posts/search",
+                params,
+                headers={"User-Agent": USER_AGENT},
+            )
+        except Exception as exc:
+            if any(check(p) for p in posts):
+                logger.warning("[FumoQoder] arctic fallback fetch failed (%r), using partial results", exc)
+                return posts
+            raise
         items = payload.get("data", []) if isinstance(payload, dict) else []
-        return self._reddit_parse(items, sub)
+        by_id = {p["id"]: p for p in posts}
+        for p in self._reddit_parse(items, sub):
+            by_id.setdefault(p["id"], p)
+        return list(by_id.values())
 
-    async def _src_reddit_pullpush(self, sub: str) -> list:
+    async def _src_reddit_pullpush(self, sub: str, is_eligible=None, need: int = 4) -> list:
         """PullPush (api.pullpush.io): the Pushshift successor, a second Reddit archive.
 
         Kept as redundancy next to Arctic Shift — different host/operator, so when one
         archive is down or rate-limited the other usually still answers. Like Arctic it
         serves i.redd.it image URLs, which aren't IP-blocked the way reddit.com is.
         """
+        check = is_eligible or (lambda _: True)
         params = {"subreddit": sub, "size": "100", "sort": "desc"}
         now = int(time.time())
         params["before"] = str(random.randint(now - 2 * 365 * 24 * 3600, now))
@@ -360,70 +509,83 @@ class FumoQoder(loader.Module):
         )
         items = payload.get("data", []) if isinstance(payload, dict) else []
         posts = self._reddit_parse(items, sub)
-        history = set(self._get("history", []) or [])
-        if any(p["id"] not in history for p in posts):
+        if sum(1 for p in posts if check(p)) >= need:
             return posts
         params.pop("before")
-        payload = await self._json(
-            "https://api.pullpush.io/reddit/search/submission/",
-            params,
-            headers={"User-Agent": USER_AGENT},
-        )
+        try:
+            payload = await self._json(
+                "https://api.pullpush.io/reddit/search/submission/",
+                params,
+                headers={"User-Agent": USER_AGENT},
+            )
+        except Exception as exc:
+            if any(check(p) for p in posts):
+                logger.warning("[FumoQoder] pullpush fallback fetch failed (%r), using partial results", exc)
+                return posts
+            raise
         items = payload.get("data", []) if isinstance(payload, dict) else []
-        return self._reddit_parse(items, sub)
+        by_id = {p["id"]: p for p in posts}
+        for p in self._reddit_parse(items, sub):
+            by_id.setdefault(p["id"], p)
+        return list(by_id.values())
 
     def _reddit_mode(self) -> str:
         """Effective reddit listing mode; legacy 'json' (direct Reddit) maps to auto."""
         mode = self._get("reddit_mode", "auto")
         return mode if mode in ("auto", "arctic", "pullpush") else "auto"
 
-    async def _src_reddit(self) -> list:
+    async def _src_reddit(self, is_eligible=None, need: int = 4) -> list:
         """List Reddit posts from a public archive (Reddit itself is IP-blocked)."""
         sub = self._get("subreddit", DEFAULT_SUBREDDIT) or DEFAULT_SUBREDDIT
         mode = self._reddit_mode()
         status = getattr(self, "_source_status", None)
         if status is None:
             self._source_status = status = {}
-        history = set(self._get("history", []) or [])
+        if is_eligible is None:
+            history_ids = set(self._seen_data()[0])
+            check = lambda p: p.get("id") not in history_ids
+        else:
+            check = is_eligible
 
         if mode == "pullpush":
             try:
-                posts = await self._src_reddit_pullpush(sub)
+                posts = await self._src_reddit_pullpush(sub, is_eligible=check, need=need)
             except Exception as exc:
                 status["reddit/pullpush"] = type(exc).__name__
                 raise
-            fresh = [p for p in posts if p["id"] not in history]
-            status["reddit/pullpush"] = f"ok ({len(fresh)} fresh)" if fresh else "0 fresh"
-            return fresh
+            eligible = [p for p in posts if check(p)]
+            status["reddit/pullpush"] = f"ok ({len(eligible)} fresh)" if eligible else "0 fresh"
+            return eligible
         if mode == "arctic":
             try:
-                posts = await self._src_reddit_arctic(sub)
+                posts = await self._src_reddit_arctic(sub, is_eligible=check, need=need)
             except Exception as exc:
                 status["reddit/arctic"] = type(exc).__name__
                 raise
-            fresh = [p for p in posts if p["id"] not in history]
-            status["reddit/arctic"] = f"ok ({len(fresh)} fresh)" if fresh else "0 fresh"
-            return fresh
+            eligible = [p for p in posts if check(p)]
+            status["reddit/arctic"] = f"ok ({len(eligible)} fresh)" if eligible else "0 fresh"
+            return eligible
 
         # auto: Arctic first (proven reliable), PullPush as the backup.
         try:
-            posts = await self._src_reddit_arctic(sub)
+            posts = await self._src_reddit_arctic(sub, is_eligible=check, need=need)
         except Exception as exc:
             logger.warning("[FumoQoder] arctic failed (%r), trying PullPush", exc)
             status["reddit/arctic"] = type(exc).__name__
-            posts = []
-        fresh = [p for p in posts if p["id"] not in history]
-        status["reddit/arctic"] = f"ok ({len(fresh)} fresh)" if fresh else "0 fresh"
-        if fresh:
-            return fresh
+            eligible = []
+        else:
+            eligible = [p for p in posts if check(p)]
+            status["reddit/arctic"] = f"ok ({len(eligible)} fresh)" if eligible else "0 fresh"
+        if eligible:
+            return eligible
         try:
-            posts = await self._src_reddit_pullpush(sub)
+            posts = await self._src_reddit_pullpush(sub, is_eligible=check, need=need)
         except Exception as exc:
             status["reddit/pullpush"] = type(exc).__name__
             raise
-        fresh = [p for p in posts if p["id"] not in history]
-        status["reddit/pullpush"] = f"ok ({len(fresh)} fresh)" if fresh else "0 fresh"
-        return fresh
+        eligible = [p for p in posts if check(p)]
+        status["reddit/pullpush"] = f"ok ({len(eligible)} fresh)" if eligible else "0 fresh"
+        return eligible
 
     # ---------- fetch ----------
 
@@ -445,28 +607,68 @@ class FumoQoder(loader.Module):
             sources.append(self._src_reddit)
         return sources
 
-    async def _pick_posts(self, count: int = 1, source: Optional[str] = None) -> tuple:
-        """Вернуть (slots, reserves_by_src, all_ids).
+    @staticmethod
+    def _photo_dims_ok(post: dict) -> bool:
+        """Проверка пропорций и суммы сторон под лимиты Telegram Photo."""
+        try:
+            w = int(post.get("width"))
+            h = int(post.get("height"))
+        except (TypeError, ValueError):
+            return True
+        if w <= 0 or h <= 0:
+            return True
+        if w + h > 10000:
+            return False
+        if max(w, h) / min(w, h) > 20:
+            return False
+        return True
 
-        slots — count основных кандидатов (round-robin по источникам).
-        reserves_by_src — {src_name: [запасные]} для замены из того же источника.
-        all_ids — set всех зарезервированных id (для освобождения _inflight).
-        """
+    async def _pick_posts(self, count: int = 1, source: Optional[str] = None) -> tuple:
+        """Вернуть (slots, reserves_by_src, all_ids, all_hashes, history_hashes)."""
         count = max(1, int(count))
-        history = set(self._get("history", []) or [])
+        hist_ids_list, hist_hashes_list = self._seen_data()
+        history_ids = set(hist_ids_list)
+        history_hashes = set(hist_hashes_list)
         self._inflight = getattr(self, "_inflight", set())
+        self._inflight_hashes = getattr(self, "_inflight_hashes", set())
         status = getattr(self, "_source_status", None)
         if status is None:
             self._source_status = status = {}
         errors = []
         sources = [self._source_by_name(source)] if source else self._active_sources()
 
+        allowed = ALBUM_OK_EXTS if count > 1 else set(EXT_MIME)
+        ffmpeg = self._ffmpeg()
+
+        def is_eligible(p: dict) -> bool:
+            if not isinstance(p, dict):
+                return False
+            ext = self._ext(p.get("url") or "")
+            pid = p.get("id")
+            if not ext or ext not in allowed or not pid:
+                return False
+            if ext == ".mp4" and not ffmpeg:
+                return False
+            if pid in history_ids or pid in self._inflight:
+                return False
+            md5 = (p.get("md5") or "").strip().lower()
+            if md5 and (md5 in history_hashes or md5 in self._inflight_hashes):
+                return False
+            if count > 1 and ext in PHOTO_EXTS and not self._photo_dims_ok(p):
+                return False
+            return True
+
         # Fetch all sources in parallel; a failing one is skipped, not fatal.
         results = await asyncio.gather(
-            *[self._safe_fetch(src) for src in sources], return_exceptions=True
+            *[
+                src(
+                    is_eligible=is_eligible,
+                    need=max(count * 2, 4) if src.__name__ == "_src_reddit" else max(count * 3, 15),
+                )
+                for src in sources
+            ],
+            return_exceptions=True,
         )
-        allowed = ALBUM_OK_EXTS if count > 1 else EXT_MIME
-        ffmpeg = self._ffmpeg()
         # {src_name: [candidates]} — все отфильтрованные кандидаты по источникам
         src_pools: dict[str, list] = {}
         for src, res in zip(sources, results):
@@ -478,20 +680,20 @@ class FumoQoder(loader.Module):
                 status[name] = type(res).__name__
                 logger.warning("[FumoQoder] source %s failed: %r", name, res)
                 continue
-            candidates, seen = [], set()
+            candidates, seen, seen_hashes = [], set(), set()
             for p in res:
-                if not isinstance(p, dict):
+                if not is_eligible(p):
                     continue
-                ext = self._ext(p.get("url") or "")
-                pid = p.get("id")
-                if not ext or ext not in allowed or not pid:
-                    continue
-                if pid in history or pid in self._inflight or pid in seen:
-                    continue
-                if ext == ".mp4" and not ffmpeg:
+                pid = p["id"]
+                md5 = (p.get("md5") or "").strip().lower()
+                if pid in seen or (md5 and md5 in seen_hashes):
                     continue
                 seen.add(pid)
-                p["ext"] = ext
+                if md5:
+                    seen_hashes.add(md5)
+                    p["md5"] = md5
+                p["ext"] = self._ext(p.get("url") or "")
+                p.setdefault("src_key", name)
                 candidates.append(p)
             random.shuffle(candidates)
             if candidates:
@@ -504,64 +706,99 @@ class FumoQoder(loader.Module):
             errors.append("no-fresh")
             raise RuntimeError("all sources failed: " + ", ".join(errors) if errors else "no fumo found")
 
-        # Основные слоты — round-robin, чтобы каждый источник получил свою долю.
         pool_names = list(src_pools.keys())
         random.shuffle(pool_names)
         slots: list[dict] = []
         # Курсор для каждого пула: сколько из него уже взяли в основные слоты.
         cursors = {n: 0 for n in pool_names}
         all_ids: set = set()
-        rr = 0
-        while len(slots) < count:
-            progressed = False
-            for _ in range(len(pool_names)):
-                name = pool_names[rr % len(pool_names)]
-                rr += 1
-                pool = src_pools[name]
-                idx = cursors[name]
-                if idx >= len(pool):
-                    continue
-                post = pool[idx]
-                cursors[name] = idx + 1
-                pid = post["id"]
-                self._inflight.add(pid)
-                all_ids.add(pid)
-                slots.append(post)
-                progressed = True
-                if len(slots) >= count:
-                    break
-            if not progressed:
-                break
+        all_hashes: set = set()
 
-        # Резервы по источникам — остатки пулов, которые не попали в основные слоты.
-        reserves_by_src: dict[str, list] = {}
-        reserve_limit = count * 2  # максимум запасных на источник
-        for name, pool in src_pools.items():
-            start = cursors.get(name, 0)
-            extras = pool[start:start + reserve_limit]
-            for p in extras:
-                pid = p["id"]
-                if pid not in all_ids:
-                    self._inflight.add(pid)
-                    all_ids.add(pid)
-                    reserves_by_src.setdefault(name, []).append(p)
+        def take_from_pool(name: str):
+            pool = src_pools[name]
+            while cursors[name] < len(pool):
+                cand = pool[cursors[name]]
+                cursors[name] += 1
+                h = cand.get("md5") or ""
+                if h and h in self._inflight_hashes:
+                    continue
+                return cand
+            return None
+
+        def reserve_post(post: dict):
+            pid = post["id"]
+            self._inflight.add(pid)
+            all_ids.add(pid)
+            h = post.get("md5") or ""
+            if h:
+                self._inflight_hashes.add(h)
+                all_hashes.add(h)
+
+        priority = "" if source else (self._get("priority", "") or "").strip().lower()
+        if priority and priority in src_pools and len(src_pools) > 1:
+            while len(slots) < count:
+                avail = [n for n in pool_names if cursors[n] < len(src_pools[n])]
+                if not avail:
+                    break
+                weights = [PRIORITY_WEIGHT if n == priority else 1 for n in avail]
+                name = random.choices(avail, weights=weights, k=1)[0]
+                post = take_from_pool(name)
+                if post is None:
+                    continue
+                reserve_post(post)
+                slots.append(post)
+        else:
+            rr = 0
+            while len(slots) < count:
+                progressed = False
+                for _ in range(len(pool_names)):
+                    name = pool_names[rr % len(pool_names)]
+                    rr += 1
+                    post = take_from_pool(name)
+                    if post is None:
+                        continue
+                    reserve_post(post)
+                    slots.append(post)
+                    progressed = True
+                    if len(slots) >= count:
+                        break
+                if not progressed:
+                    break
 
         if not slots:
             errors.append("no-fresh")
             raise RuntimeError("all sources failed: " + ", ".join(errors) if errors else "no fumo found")
-        return slots, reserves_by_src, all_ids
 
-    async def _safe_fetch(self, src):
-        return await src()
+        # Резервы по источникам — остатки пулов, которые не попали в основные слоты.
+        reserves_by_src: dict[str, list] = {}
+        reserve_limit = count * 2
+        for name, pool in src_pools.items():
+            idx = cursors.get(name, 0)
+            extras = []
+            while idx < len(pool) and len(extras) < reserve_limit:
+                p = pool[idx]
+                idx += 1
+                pid = p["id"]
+                h = p.get("md5") or ""
+                if pid in all_ids or (h and h in self._inflight_hashes):
+                    continue
+                reserve_post(p)
+                extras.append(p)
+            if extras:
+                reserves_by_src[name] = extras
 
-    def _commit_history(self, ids: list):
-        """Persist sent-post ids in a single db write (called after a successful send)."""
-        ids = [i for i in ids if i]
-        if not ids:
+        return slots, reserves_by_src, all_ids, all_hashes, history_hashes
+
+    def _commit_history(self, ids: list, hashes: Optional[list] = None):
+        """Persist sent-post ids and md5 hashes in a single db write."""
+        new_ids = [i for i in ids if i]
+        new_hashes = [h for h in (hashes or ()) if h]
+        if not new_ids and not new_hashes:
             return
-        history = self._get("history", []) or []
-        history.extend(ids)
-        self._set("history", history[-MAX_HISTORY:])
+        cur_ids, cur_hashes = self._seen_data()
+        merged_ids = list(dict.fromkeys([*cur_ids, *new_ids]))[-MAX_HISTORY:]
+        merged_hashes = list(dict.fromkeys([*cur_hashes, *new_hashes]))[-MAX_HISTORY:]
+        self._set("seen", {"ids": merged_ids, "md5": merged_hashes})
 
     async def _download(self, url: str, max_size: int = MAX_IMAGE_SIZE) -> bytes:
         session = await self._http()
@@ -573,14 +810,14 @@ class FumoQoder(loader.Module):
             # Bail out before pulling megabytes we're going to discard anyway
             # (e.g. an oversized photo that can't go into an album).
             if resp.content_length and resp.content_length > max_size:
-                raise RuntimeError(f"image > {max_size // (1024 * 1024)}MB")
+                raise _NonRetryableDownloadError(f"image > {max_size // (1024 * 1024)}MB")
             data = bytearray()
             async for chunk in resp.content.iter_chunked(64 * 1024):
                 data.extend(chunk)
                 if len(data) > max_size:
-                    raise RuntimeError(f"image > {max_size // (1024 * 1024)}MB")
+                    raise _NonRetryableDownloadError(f"image > {max_size // (1024 * 1024)}MB")
         if not data:
-            raise RuntimeError("empty response")
+            raise _NonRetryableDownloadError("empty response")
         return bytes(data)
 
     def _ffmpeg(self) -> str:
@@ -605,6 +842,11 @@ class FumoQoder(loader.Module):
         except Exception:
             pass
 
+    @staticmethod
+    def _read_file_bytes(path: str) -> bytes:
+        with open(path, "rb") as fh:
+            return fh.read()
+
     async def _mux_video(self, post: dict) -> Optional[bytes]:
         """Fetch a Reddit video WITH audio by muxing its DASH (or HLS) stream.
 
@@ -623,6 +865,8 @@ class FumoQoder(loader.Module):
         tmp.close()
         try:
             for src in streams:
+                if urllib.parse.urlparse(src).scheme not in ("http", "https"):
+                    continue
                 cmd = [
                     ff, "-y",
                     "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
@@ -640,26 +884,33 @@ class FumoQoder(loader.Module):
                     )
                     _, err = await asyncio.wait_for(proc.communicate(), timeout=120)
                 except asyncio.TimeoutError:
-                    await self._kill(proc)
                     logger.warning("[FumoQoder] ffmpeg timed out for %s", post.get("id"))
                     continue
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
-                    await self._kill(proc)
                     logger.warning("[FumoQoder] ffmpeg failed for %s: %r", post.get("id"), exc)
                     continue
+                finally:
+                    await self._kill(proc)
                 if proc.returncode != 0:
                     logger.warning(
                         "[FumoQoder] ffmpeg rc=%s for %s: %s",
                         proc.returncode, post.get("id"), (err or b"")[-300:],
                     )
                     continue
-                with open(tmp.name, "rb") as fh:
-                    data = fh.read()
-                if not data:
+                try:
+                    fsize = os.path.getsize(tmp.name)
+                except OSError:
                     continue
-                if len(data) > MAX_VIDEO_SIZE:
+                if fsize == 0:
+                    continue
+                if fsize > MAX_VIDEO_SIZE:
                     logger.info("[FumoQoder] muxed video > %dMB, skipping", MAX_VIDEO_SIZE // (1024 * 1024))
                     return None
+                data = await asyncio.to_thread(self._read_file_bytes, tmp.name)
+                if not data:
+                    continue
                 return data
             return None
         finally:
@@ -676,52 +927,58 @@ class FumoQoder(loader.Module):
         if count is None:
             count = self._get("count", 1)
         count = max(1, min(MAX_COUNT, int(count or 1)))
-        slots, reserves_by_src, all_reserved = await self._pick_posts(count, source)
+        slots, reserves_by_src, all_reserved, all_hashes, history_hashes = await self._pick_posts(count, source)
         files, sent, sizes = [], [], []
+        failed_ids: set = set()
+        used_ids: set = set()
+        batch_hashes: set = set()
 
         try:
             # Albums can't mix photos with stickers (.webp) or GIFs — keep only the
             # Telegram-safe set for multi-file sends.
             album = count > 1
             if album:
-                compatible = [p for p in slots if p["ext"] in ALBUM_OK_EXTS]
-                if compatible:
-                    slots = compatible
-                    album = len(slots) > 1
-                else:
-                    slots = slots[:1]
-                    album = False
+                slots = [p for p in slots if p["ext"] in ALBUM_OK_EXTS]
+                album = len(slots) > 1
 
             last_err = None
             for slot_post in slots:
                 # Очередь: основной пост, потом запасные из того же источника,
                 # и только в конце — из остальных.
-                src_name = slot_post["src"]
+                src_key = slot_post["src_key"]
                 candidates = [slot_post]
-                candidates.extend(reserves_by_src.get(src_name, []))
+                candidates.extend(reserves_by_src.get(src_key, []))
                 for other_src, other_reserves in reserves_by_src.items():
-                    if other_src != src_name:
+                    if other_src != src_key:
                         candidates.extend(other_reserves)
 
-                filled = False
                 for post in candidates:
+                    pid = post["id"]
+                    if pid in failed_ids or pid in used_ids:
+                        continue
                     data = None
                     if post.get("video_dash") or post.get("video_hls"):
                         try:
                             data = await self._mux_video(post)
                         except Exception as exc:
                             last_err = exc
-                            logger.warning("[FumoQoder] mux failed for %s: %r", post["id"], exc)
+                            logger.warning("[FumoQoder] mux failed for %s: %r", pid, exc)
+                            failed_ids.add(pid)
                             continue
                         if data is None:
                             last_err = RuntimeError("video skipped: ffmpeg missing or mux failed")
-                            logger.info("[FumoQoder] skipping video %s: no ffmpeg / mux failed", post["id"])
+                            logger.info("[FumoQoder] skipping video %s: no ffmpeg / mux failed", pid)
+                            failed_ids.add(pid)
                             continue
                     else:
                         cap = MAX_PHOTO_SIZE if (album and post["ext"] in PHOTO_EXTS) else MAX_IMAGE_SIZE
                         for attempt in range(3):
                             try:
                                 data = await self._download(post["url"], max_size=cap)
+                                break
+                            except _NonRetryableDownloadError as exc:
+                                last_err = exc
+                                logger.info("[FumoQoder] download %s skipped: %s", post["url"], exc)
                                 break
                             except aiohttp.ClientResponseError as exc:
                                 last_err = exc
@@ -732,25 +989,43 @@ class FumoQoder(loader.Module):
                             except Exception as exc:
                                 last_err = exc
                                 logger.warning("[FumoQoder] download failed for %s: %r", post["url"], exc)
+                            if attempt < 2:
+                                await asyncio.sleep(0.5 * (attempt + 1))
                     if data is None:
+                        failed_ids.add(pid)
                         continue
                     size = len(data)
                     if album and post["ext"] in PHOTO_EXTS and size > MAX_PHOTO_SIZE:
                         last_err = RuntimeError("photo > 10MB in album")
-                        logger.info("[FumoQoder] skipping %s: photo > 10MB in album", post["id"])
+                        logger.info("[FumoQoder] skipping %s: photo > 10MB in album", pid)
+                        failed_ids.add(pid)
                         continue
+                    md5 = hashlib.md5(data).hexdigest()
+                    reserved_md5 = (post.get("md5") or "").strip().lower()
+                    if (
+                        md5 in history_hashes
+                        or md5 in batch_hashes
+                        or (md5 in self._inflight_hashes and md5 != reserved_md5)
+                    ):
+                        last_err = RuntimeError(f"duplicate md5: {md5}")
+                        logger.info("[FumoQoder] skipping %s: duplicate md5 %s", pid, md5)
+                        failed_ids.add(pid)
+                        continue
+                    post["md5"] = md5
+                    batch_hashes.add(md5)
+                    self._inflight_hashes.add(md5)
+                    all_hashes.add(md5)
                     logger.debug("[FumoQoder] RAW POST %r", post)
                     file = BytesIO(data)
-                    file.name = f"fumo_{post['id']}{post['ext']}"
+                    file.name = f"fumo_{pid}{post['ext']}"
                     files.append(file)
                     sent.append(post)
                     sizes.append(size)
-                    filled = True
+                    used_ids.add(pid)
                     # Убираем использованный пост из всех резервных очередей,
                     # чтобы другой слот его не взял повторно.
-                    post_id = post["id"]
                     for rlist in reserves_by_src.values():
-                        rlist[:] = [r for r in rlist if r["id"] != post_id]
+                        rlist[:] = [r for r in rlist if r["id"] != pid]
                     break
                 if len(files) >= count:
                     break
@@ -760,7 +1035,10 @@ class FumoQoder(loader.Module):
             kwargs = {}
             if len(files) == 1:
                 ext = sent[0]["ext"]
-                as_doc = ext == ".webp" or (ext in PHOTO_EXTS and sizes[0] > MAX_PHOTO_SIZE)
+                as_doc = ext == ".webp" or (
+                    ext in PHOTO_EXTS
+                    and (sizes[0] > MAX_PHOTO_SIZE or not self._photo_dims_ok(sent[0]))
+                )
                 if ext == ".webp":
                     kwargs["mime_type"] = "application/octet-stream"
                 elif not as_doc:
@@ -768,24 +1046,29 @@ class FumoQoder(loader.Module):
                 kwargs["force_document"] = as_doc
             if schedule:
                 kwargs["schedule"] = datetime.fromtimestamp(schedule, timezone.utc)
-            num = None if is_test else int(self._get("post_num", 0) or 0) + 1
+            num = None if is_test else int(self._state_get("post_num", 0) or 0) + 1
             msg = await self.client.send_file(
                 entity, files[0] if len(files) == 1 else files,
                 caption=self._caption(sent, num), **kwargs,
             )
         finally:
-            # Освободить все зарезервированные id; в history попадут только отправленные.
+            # Освободить все зарезервированные id и md5; в seen попадут только отправленные.
             for pid in all_reserved:
                 self._inflight.discard(pid)
+            for h in all_hashes:
+                self._inflight_hashes.discard(h)
 
-        self._commit_history([p["id"] for p in sent])
         if not is_test:
-            stamp = schedule if schedule else time.time()
-            self._set("post_num", num)
-            self._set("last_post_ts", stamp)
-            self._set("last_source", sent[0]["src"])
-            self._set("last_url", sent[0]["url"])
-            self._next_post = stamp + self._get("interval", DEFAULT_INTERVAL)
+            self._commit_history([p["id"] for p in sent], [p.get("md5") for p in sent])
+            updates = {
+                "post_num": num,
+                "last_post_ts": time.time(),
+                "last_source": sent[0]["src"],
+                "last_url": sent[0]["url"],
+            }
+            if schedule:
+                updates["sched_pending"] = schedule
+            self._state_update(**updates)
         logger.info(
             "[FumoQoder] %s n=%d src=%s id=%s target=%s msg_id=%s",
             "TEST" if is_test else ("SCHEDULED" if schedule else "SENT"),
@@ -793,6 +1076,20 @@ class FumoQoder(loader.Module):
             getattr(entity, "id", entity), getattr(msg, "id", "?"),
         )
         return sent
+
+    @staticmethod
+    def _utf16_len(s: str) -> int:
+        return len(s.encode("utf-16-le")) // 2
+
+    @staticmethod
+    def _trim_broken_html(cut: str) -> str:
+        amp = cut.rfind("&")
+        if amp != -1 and ";" not in cut[amp:]:
+            cut = cut[:amp]
+        lt = cut.rfind("<")
+        if lt != -1 and ">" not in cut[lt:]:
+            cut = cut[:lt]
+        return cut
 
     def _caption(self, posts, num: Optional[int] = None) -> str:
         if isinstance(posts, dict):
@@ -808,15 +1105,13 @@ class FumoQoder(loader.Module):
             "{url}": utils.escape_html(first["url"]),
             "{tags}": utils.escape_html(first.get("tags", "")),
             "{id}": utils.escape_html(first["id"]),
-            "{num}": str(num if num is not None else self._get("post_num", 0)),
+            "{num}": str(num if num is not None else self._state_get("post_num", 0)),
             "{date}": now.strftime("%Y-%m-%d"),
             "{time}": now.strftime("%H:%M:%S"),
         }
 
         def render(t: str) -> str:
-            for k, v in vals.items():
-                t = t.replace(k, str(v))
-            return t
+            return _PLACEHOLDER_RE.sub(lambda m: str(vals[m.group(0)]), t)
 
         parts = []
         # Escape the user's template too, so a literal '<' (e.g. "<3") can't break
@@ -843,13 +1138,22 @@ class FumoQoder(loader.Module):
                 ]
                 parts.append("\n".join(lines))
         caption = "\n\n".join(parts)
-        # Media captions are capped at 1024 chars; a 10-post album footer can exceed it.
-        if len(caption) > CAPTION_LIMIT:
-            cut = caption[:CAPTION_LIMIT - 1]
-            # Don't slice through an escaped entity like &amp; — drop a dangling one.
-            amp = cut.rfind("&")
-            if amp != -1 and ";" not in cut[amp:]:
-                cut = cut[:amp]
+        # Лимит Telegram считается в UTF-16 code units; эмодзи занимают по 2 единицы.
+        if self._utf16_len(caption) > CAPTION_LIMIT:
+            limit = CAPTION_LIMIT - 1
+            acc, total = [], 0
+            for ch in caption:
+                w = 2 if ord(ch) > 0xFFFF else 1
+                if total + w > limit:
+                    break
+                acc.append(ch)
+                total += w
+            cut = self._trim_broken_html("".join(acc))
+            if cut.count("<b>") > cut.count("</b>"):
+                while cut and self._utf16_len(cut) + 4 > limit:
+                    cut = self._trim_broken_html(cut[:-1])
+                if cut.count("<b>") > cut.count("</b>"):
+                    cut += "</b>"
             caption = cut + "\u2026"
         return caption
 
@@ -878,12 +1182,14 @@ class FumoQoder(loader.Module):
             except asyncio.CancelledError:
                 raise
             except Exception:
-                pass
+                logger.exception("[FumoQoder] loop error")
+                self._next_post = max(self._next_post, time.time() + 60)
             await asyncio.sleep(15)
 
     async def _tick_live(self):
         try:
             await self._send(await self._target())
+            self._next_post = time.time() + self._get("interval", DEFAULT_INTERVAL)
         except FloodWaitError as exc:
             logger.warning("[FumoQoder] FloodWait %ss", exc.seconds)
             self._next_post = time.time() + exc.seconds + 30
@@ -908,7 +1214,7 @@ class FumoQoder(loader.Module):
             return hh, mm
         return None
 
-    def _next_fire(self, base: float, now: Optional[float] = None) -> float:
+    def _next_fire(self, base: float, now: Optional[float] = None, min_lead: float = 0.0) -> float:
         """When to publish the next post, given the last (already queued) one at `base`.
 
         With a `.fumotime` HH:MM set, the post goes at that local wall-clock time on
@@ -916,23 +1222,23 @@ class FumoQoder(loader.Module):
         interval); otherwise it is simply `base + interval`.
         """
         interval = self._get("interval", DEFAULT_INTERVAL)
+        anchor = now if now is not None else base
+        floor = anchor + min_lead
         hm = self._parse_post_time()
         if hm is None:
             fire = base + interval
-            if now is not None and fire <= now:
-                fire = now + interval
+            if fire <= floor:
+                fire = max(floor, anchor + interval)
             return fire
         hh, mm = hm
         days = max(1, int(round(interval / 86400)))
-        base_dt = datetime.fromtimestamp(base, tz=timezone.utc).astimezone()
-        # Start from the SAME date at HH:MM, then roll forward in whole-day steps
-        # until it's strictly in the future — so an empty queue at 06:00 with
-        # .fumotime 07:00 fires today at 07:00, not tomorrow.
-        cand = base_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
-        floor = now if now is not None else base
-        while cand.timestamp() <= floor:
-            cand += timedelta(days=days)
-        return cand.timestamp()
+        d = datetime.fromtimestamp(base, tz=timezone.utc).astimezone().date()
+        while True:
+            # Пересчитываем таймзону на каждую дату, чтобы переход DST не сдвигал час.
+            cand = datetime(d.year, d.month, d.day, hh, mm).astimezone()
+            if cand.timestamp() > floor:
+                return cand.timestamp()
+            d += timedelta(days=days)
 
     async def _last_scheduled_ts(self, entity) -> float:
         """Publish time of the latest message in Telegram's Scheduled queue (0 if none).
@@ -941,7 +1247,7 @@ class FumoQoder(loader.Module):
         the user scheduled by hand, and stays correct across reloads.
         """
         if GetScheduledHistoryRequest is None:
-            return self._get("sched_pending", 0) or 0
+            return self._state_get("sched_pending", 0) or 0
         peer = await self.client.get_input_entity(entity)
         res = await self.client(GetScheduledHistoryRequest(peer=peer, hash=0))
         stamps = [
@@ -964,14 +1270,11 @@ class FumoQoder(loader.Module):
             last = await self._last_scheduled_ts(entity)
             if last > now:
                 # A post is already pending in the queue — just track it.
-                self._set("sched_pending", last)
+                self._state_update(sched_pending=last)
                 self._next_post = last
                 return
-            fire_at = self._next_fire(last if last else now, now)
-            if fire_at <= now:
-                fire_at = now + self._get("interval", DEFAULT_INTERVAL)
+            fire_at = self._next_fire(last if last else now, now, min_lead=30)
             await self._send(entity, schedule=fire_at)
-            self._set("sched_pending", fire_at)
             self._next_post = fire_at
         except FloodWaitError as exc:
             logger.warning("[FumoQoder] FloodWait %ss", exc.seconds)
@@ -985,7 +1288,7 @@ class FumoQoder(loader.Module):
 
     def _backoff(self, ts: float):
         """Push the loop gate forward so a failing tick doesn't retry every 15s."""
-        self._set("sched_pending", ts)
+        self._state_update(sched_pending=ts)
         self._next_post = ts
 
     def _rearm_schedule(self):
@@ -994,7 +1297,7 @@ class FumoQoder(loader.Module):
         (_tick_schedule no-ops while a future post is already queued, so this can't
         double-post — it just makes target/time/interval edits take effect at once.)"""
         if self._get("schedule_mode", False):
-            self._set("sched_pending", 0)
+            self._state_update(sched_pending=0)
             self._next_post = 0
 
     # ---------- commands ----------
@@ -1044,7 +1347,7 @@ class FumoQoder(loader.Module):
             if reply is None:
                 entity, stored = await message.get_chat(), message.chat_id
             else:
-                entity, stored = reply.chat, reply.chat_id
+                entity, stored = await reply.get_chat(), reply.chat_id
         else:
             entity, stored = await message.get_chat(), message.chat_id
         self._set("target", stored)
@@ -1196,7 +1499,7 @@ class FumoQoder(loader.Module):
         args = utils.get_args_raw(message).lower()
         if args in ("on", "1", "enable"):
             self._set("schedule_mode", True)
-            self._set("sched_pending", 0)
+            self._state_update(sched_pending=0)
             self._next_post = 0  # let the gated loop queue the first post promptly
             await utils.answer(
                 message, "\U0001F4C5 <b>Schedule mode ON.</b> Next posts go to "
@@ -1204,7 +1507,7 @@ class FumoQoder(loader.Module):
             )
         elif args in ("off", "0", "disable"):
             self._set("schedule_mode", False)
-            self._set("sched_pending", 0)
+            self._state_update(sched_pending=0)
             self._next_post = time.time() + self._get("interval", DEFAULT_INTERVAL)
             await utils.answer(
                 message, "\U0001F4C5 <b>Schedule mode OFF.</b> Posts are sent live when due. "
@@ -1262,7 +1565,7 @@ class FumoQoder(loader.Module):
         """Show or set the post counter that appears as #N at the top of each caption."""
         args = utils.get_args_raw(message).strip()
         if not args:
-            num = int(self._get("post_num", 0) or 0)
+            num = int(self._state_get("post_num", 0) or 0)
             await utils.answer(
                 message, f"\U0001F522 <b>Post counter:</b> <code>#{num}</code> "
                 "(next post = <code>#{}</code>)\n<i>Set your own:</i> <code>.fumonum 57</code>".format(num + 1)
@@ -1276,7 +1579,7 @@ class FumoQoder(loader.Module):
         if num < 0:
             await utils.answer(message, "\u26A0\uFE0F <b>Number must be >= 0.</b>")
             return
-        self._set("post_num", num)
+        self._state_update(post_num=num)
         await utils.answer(
             message, f"\U0001F522 <b>Counter set to</b> <code>#{num}</code>, "
             f"next post will be <code>#{num + 1}</code>."
@@ -1358,6 +1661,35 @@ class FumoQoder(loader.Module):
         await utils.answer(message, f"\U0001F338 <b>Konachan:</b> <code>konachan.{args}</code>{note}")
 
     @loader.command(
+        ru_doc="Приоритетный источник: .fumopriority safebooru|konachan|reddit|off",
+        en_doc="Priority source: .fumopriority safebooru|konachan|reddit|off",
+    )
+    async def fumopriority(self, message):
+        """Prefer one source in the random mix: .fumopriority safebooru|konachan|reddit|off"""
+        args = utils.get_args_raw(message).strip().lower()
+        if not args:
+            cur = (self._get("priority", "") or "").strip() or "off"
+            await utils.answer(
+                message, f"<b>Priority:</b> <code>{utils.escape_html(cur)}</code>\n"
+                "<code>.fumopriority safebooru|konachan|reddit|off</code>"
+            )
+            return
+        if args in ("off", "none", "clear", "equal"):
+            self._set("priority", "")
+            await utils.answer(message, "\u2696\uFE0F <b>Priority:</b> <code>off</code> (equal mix)")
+            return
+        if args not in SOURCE_MAP:
+            await utils.answer(
+                message, "\u26A0\uFE0F <b>Usage:</b> <code>.fumopriority safebooru|konachan|reddit|off</code>"
+            )
+            return
+        self._set("priority", args)
+        note = ""
+        if args == "reddit" and not self._get("reddit", True):
+            note = "\n\u26A0\uFE0F <i>Reddit source is currently disabled (.fumoreddit on).</i>"
+        await utils.answer(message, f"\u2B50 <b>Priority:</b> <code>{args}</code>{note}")
+
+    @loader.command(
         ru_doc="Отправить фумо сейчас: .fumotest [safebooru|konachan|reddit] [count]",
         en_doc="Post fumo now: .fumotest [source] [count]",
     )
@@ -1400,7 +1732,9 @@ class FumoQoder(loader.Module):
     )
     async def fumoreset(self, message):
         """Clear the seen-posts history so old pictures can be posted again (settings are kept)"""
-        count = len(self._get("history", []) or [])
+        ids, _ = self._seen_data()
+        count = len(ids)
+        self._set("seen", {"ids": [], "md5": []})
         self._set("history", [])
         await utils.answer(
             message, f"\U0001F9F9 <b>History cleared:</b> <code>{count}</code> ids. "
@@ -1415,7 +1749,7 @@ class FumoQoder(loader.Module):
         """Show all settings and which sources are active"""
         target = self._get("target", None)
         target_str = str(target) if target else "Saved Messages"
-        last_time = self._get("last_post_ts", 0)
+        last_time = self._state_get("last_post_ts", 0)
         last_str = (
             datetime.fromtimestamp(last_time, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             if last_time else "never"
@@ -1453,10 +1787,11 @@ class FumoQoder(loader.Module):
             f"<b>Target:</b> <code>{utils.escape_html(target_str)}</code>\n"
             f"<b>Interval:</b> <code>{fmt_interval(self._get('interval', DEFAULT_INTERVAL))}</code>\n"
             f"<b>Per send:</b> <code>{self._get('count', 1)}</code>\n"
-            f"<b>Post counter:</b> <code>#{int(self._get('post_num', 0) or 0)}</code>\n"
+            f"<b>Post counter:</b> <code>#{int(self._state_get('post_num', 0) or 0)}</code>\n"
             f"<b>Schedule mode:</b> {'on' if self._get('schedule_mode', False) else 'off'}\n"
             f"<b>Post time:</b> <code>{utils.escape_html(self._get('post_time', '') or '—')}</code>\n"
             f"<b>Sources:</b> <code>{utils.escape_html(', '.join(active))}</code>\n"
+            f"<b>Priority:</b> <code>{utils.escape_html((self._get('priority', '') or '').strip() or 'off')}</code>\n"
             f"<b>Source health:</b> <code>{utils.escape_html(', '.join(health))}</code>\n"
             f"<b>Reddit media:</b> <code>{utils.escape_html(self._get('reddit_media', 'pics'))}</code>\n"
             f"<b>ffmpeg (video sound):</b> <code>{'found' if self._ffmpeg() else 'NOT found — videos skipped'}</code>\n"
@@ -1465,7 +1800,7 @@ class FumoQoder(loader.Module):
             f"<b>Caption:</b> <code>{utils.escape_html(self._get('caption', '') or '—')}</code>\n"
             f"<b>Exclude:</b> <code>{utils.escape_html(self._exclude() or '—')}</code>\n"
             f"<b>Last post:</b> <code>{last_str}</code> "
-            f"({utils.escape_html(self._get('last_source', '') or '—')})",
+            f"({utils.escape_html(self._state_get('last_source', '') or '—')})",
         )
 
     @loader.command(
@@ -1495,7 +1830,8 @@ class FumoQoder(loader.Module):
             "<code>.fumotags</code> — show tags per source\n"
             "<code>.fumotags safebooru fumo_(doll) touhou</code> — set tags for one source\n"
             "<code>.fumoexclude nude gore</code> — minus-tag blacklist for boorus\n"
-            "<code>.fumokonachan net|com</code> — konachan.net (safe) / konachan.com (R-18, filtered)\n\n"
+            "<code>.fumokonachan net|com</code> — konachan.net (safe) / konachan.com (R-18, filtered)\n"
+            "<code>.fumopriority safebooru|konachan|reddit|off</code> — prefer one source in mix\n\n"
             "<b>Reddit</b>\n"
             "<code>.fumoreddit on|off</code> — Reddit source (mixed with the boorus)\n"
             "<code>.fumosub Fumofumo</code> — subreddit\n"
