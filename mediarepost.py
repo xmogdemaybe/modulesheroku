@@ -20,6 +20,7 @@
 import asyncio
 import logging
 import mimetypes
+import os
 import re
 import tempfile
 import time
@@ -42,8 +43,14 @@ from .. import loader, utils
 logger = logging.getLogger(__name__)
 
 CHUNK_TIMEOUT_SEC = 60
+THUMB_TIMEOUT_SEC = 60
+UPLOAD_MIN_TIMEOUT_SEC = 300
 MAX_NET_RETRIES = 3
 MAX_REF_RETRIES = 3
+
+
+def _upload_timeout(total_bytes: int) -> float:
+    return max(UPLOAD_MIN_TIMEOUT_SEC, total_bytes / (64 * 1024) + 120)
 
 try:
     import cryptg  # noqa: F401
@@ -244,10 +251,25 @@ class MediaRepostMod(loader.Module):
         if self._task and not self._task.done():
             self._task.cancel()
 
+    async def _sleep_or_stop(self, seconds: float) -> bool:
+        if seconds <= 0:
+            return self._stop_event.is_set()
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return self._stop_event.is_set()
+
     async def _auto_resume_job(self, job: dict):
         try:
             await asyncio.sleep(5)
-            if self._unloading or (self._task and not self._task.done()):
+            cur_job = self.get("active_job")
+            if (
+                self._unloading
+                or not isinstance(cur_job, dict)
+                or not cur_job.get("active")
+                or (self._task and not self._task.done())
+            ):
                 return
             src = str(job.get("source_raw") or job.get("source_id") or "")
             dst = str(job.get("target_raw") or job.get("target_id") or "")
@@ -255,6 +277,13 @@ class MediaRepostMod(loader.Module):
                 return
             source_entity = await self._resolve_entity(src)
             target_entity = await self._resolve_entity(dst)
+            cur_job = self.get("active_job")
+            if (
+                self._unloading
+                or not isinstance(cur_job, dict)
+                or not cur_job.get("active")
+            ):
+                return
             await self._start_job(
                 source_entity, target_entity, src, dst, silent_notify=True
             )
@@ -338,7 +367,9 @@ class MediaRepostMod(loader.Module):
         src_raw: str,
         dst_raw: str,
         silent_notify: bool = False,
-    ):
+    ) -> bool:
+        if self._task and not self._task.done():
+            return False
         src_title = (
             getattr(source_entity, "title", None)
             or getattr(source_entity, "username", None)
@@ -389,6 +420,7 @@ class MediaRepostMod(loader.Module):
                 )
             except Exception:
                 pass
+        return True
 
     def _build_caption(
         self, msg: Message, post_id: int, is_comment: bool, batch_label: str = ""
@@ -448,7 +480,8 @@ class MediaRepostMod(loader.Module):
         if getattr(msg, "document", None) and msg.media:
             done = 0
             it = self._client.iter_download(msg.media, request_size=chunk_bytes).__aiter__()
-            with open(dest, "wb") as f:
+            f = await utils.run_sync(open, dest, "wb")
+            try:
                 while True:
                     if self._stop_event.is_set():
                         return False
@@ -458,7 +491,7 @@ class MediaRepostMod(loader.Module):
                         )
                     except StopAsyncIteration:
                         break
-                    f.write(chunk)
+                    await utils.run_sync(f.write, chunk)
                     done += len(chunk)
                     elapsed = max(0.05, time.monotonic() - started)
                     self._progress = {
@@ -468,6 +501,11 @@ class MediaRepostMod(loader.Module):
                         "total": est_size or done,
                         "speed": done / elapsed,
                     }
+            finally:
+                try:
+                    await utils.run_sync(f.close)
+                except BaseException:
+                    f.close()
             if not _is_file_complete(dest, msg, est_size):
                 actual = dest.stat().st_size if dest.exists() else 0
                 raise IOError(f"Недокачан файл ({actual}/{est_size} байт)")
@@ -483,11 +521,17 @@ class MediaRepostMod(loader.Module):
                 "speed": received / elapsed,
             }
 
+        dest.unlink(missing_ok=True)
         saved = await asyncio.wait_for(
             msg.download_media(file=str(dest), progress_callback=_cb),
             timeout=CHUNK_TIMEOUT_SEC * 2,
         )
-        return bool(saved and _is_file_complete(Path(saved), msg, est_size))
+        if not saved:
+            return False
+        saved_path = Path(saved)
+        if saved_path != dest and saved_path.exists():
+            os.replace(saved_path, dest)
+        return _is_file_complete(dest, msg, est_size)
 
     async def _download_with_retries(
         self,
@@ -515,9 +559,13 @@ class MediaRepostMod(loader.Module):
                 except Exception as re_err:
                     self._state["last_error"] = f"refresh msg {msg.id}: {re_err}"
                     return False, msg
+            except asyncio.CancelledError:
+                dest.unlink(missing_ok=True)
+                raise
             except FloodWaitError as e:
                 self._state["last_error"] = f"FloodWait dl {e.seconds} с"
-                await asyncio.sleep(e.seconds + 3)
+                if await self._sleep_or_stop(e.seconds + 3):
+                    break
             except (asyncio.TimeoutError, ConnectionError, OSError) as e:
                 dest.unlink(missing_ok=True)
                 net_retries += 1
@@ -526,7 +574,8 @@ class MediaRepostMod(loader.Module):
                 )
                 if net_retries > MAX_NET_RETRIES:
                     return False, msg
-                await asyncio.sleep(3 * net_retries)
+                if await self._sleep_or_stop(3 * net_retries):
+                    break
                 try:
                     msg = await self._refresh_message(msg, source_entity, post_id=post_id)
                 except Exception:
@@ -580,13 +629,13 @@ class MediaRepostMod(loader.Module):
                     break
                 except FloodWaitError as e:
                     self._state["last_error"] = f"FloodWait send {e.seconds} с"
-                    await asyncio.sleep(e.seconds + 3)
+                    if await self._sleep_or_stop(e.seconds + 3):
+                        return False, force_reupload
                 except Exception as e:
                     if "PROTECTED" in str(e).upper() or "RESTRICTED" in str(e).upper():
                         force_reupload = True
                         break
                     logger.warning("MediaRepost fast-send failed for msg %s: %s", msg.id, e)
-                    force_reupload = True
                     break
 
         if self._stop_event.is_set():
@@ -617,16 +666,19 @@ class MediaRepostMod(loader.Module):
                 if video_attrs:
                     send_kwargs["attributes"] = video_attrs
                 if getattr(doc, "thumbs", None):
+                    thumb_path = tmp_root / f"mr_{post_id}_{msg.id}_thumb.jpg"
                     try:
-                        thumb_path = tmp_root / f"mr_{post_id}_{msg.id}_thumb.jpg"
-                        t_saved = await self._client.download_media(
-                            msg, thumb=-1, file=str(thumb_path)
+                        t_saved = await asyncio.wait_for(
+                            self._client.download_media(
+                                msg, thumb=-1, file=str(thumb_path)
+                            ),
+                            timeout=THUMB_TIMEOUT_SEC,
                         )
                         if t_saved and Path(t_saved).exists():
                             thumb_file = Path(t_saved)
                             send_kwargs["thumb"] = str(thumb_file)
                     except Exception:
-                        pass
+                        thumb_path.unlink(missing_ok=True)
 
             upload_started = time.monotonic()
 
@@ -640,22 +692,39 @@ class MediaRepostMod(loader.Module):
                     "speed": sent / elapsed,
                 }
 
+            upload_timeout = _upload_timeout(file_size)
+            net_retries = 0
             while not self._stop_event.is_set():
                 try:
-                    await self._client.send_file(
-                        target_entity,
-                        str(tmp_file),
-                        progress_callback=_up_cb,
-                        **send_kwargs,
+                    upload_started = time.monotonic()
+                    await asyncio.wait_for(
+                        self._client.send_file(
+                            target_entity,
+                            str(tmp_file),
+                            progress_callback=_up_cb,
+                            **send_kwargs,
+                        ),
+                        timeout=upload_timeout,
                     )
                     self._state["reposted"] += 1
                     self._state["bytes_transferred"] += file_size
                     if delay > 0:
-                        await asyncio.sleep(delay)
+                        await self._sleep_or_stop(delay)
                     return True, force_reupload
                 except FloodWaitError as e:
                     self._state["last_error"] = f"FloodWait up {e.seconds} с"
-                    await asyncio.sleep(e.seconds + 3)
+                    if await self._sleep_or_stop(e.seconds + 3):
+                        return False, force_reupload
+                except (asyncio.TimeoutError, ConnectionError, OSError) as e:
+                    net_retries += 1
+                    self._state["last_error"] = (
+                        f"сеть up msg {msg.id} ({net_retries}/{MAX_NET_RETRIES}): {e}"
+                    )
+                    if net_retries > MAX_NET_RETRIES:
+                        self._state["skipped"] += 1
+                        return False, force_reupload
+                    if await self._sleep_or_stop(3 * net_retries):
+                        return False, force_reupload
                 except Exception as e:
                     logger.exception("MediaRepost: ошибка загрузки msg %s", msg.id)
                     self._state["last_error"] = f"up msg {msg.id}: {e}"
@@ -723,10 +792,13 @@ class MediaRepostMod(loader.Module):
                     break
                 except FloodWaitError as e:
                     self._state["last_error"] = f"FloodWait album {e.seconds} с"
-                    await asyncio.sleep(e.seconds + 3)
+                    if await self._sleep_or_stop(e.seconds + 3):
+                        return force_reupload
                 except Exception as e:
+                    if "PROTECTED" in str(e).upper() or "RESTRICTED" in str(e).upper():
+                        force_reupload = True
+                        break
                     logger.warning("MediaRepost fast album failed: %s", e)
-                    force_reupload = True
                     break
 
         if self._stop_event.is_set():
@@ -779,29 +851,44 @@ class MediaRepostMod(loader.Module):
                     "speed": overall_done / elapsed,
                 }
 
+            album_timeout = _upload_timeout(total_batch_bytes)
             sent_ok = False
+            net_retries = 0
             while not self._stop_event.is_set():
                 try:
                     completed_bytes = 0
                     prev_sent = 0
                     prev_total = 0
                     upload_started = time.monotonic()
-                    await self._client.send_file(
-                        target_entity,
-                        [str(p) for p in downloaded_files],
-                        caption=album_caption,
-                        supports_streaming=True,
-                        progress_callback=_up_cb,
+                    await asyncio.wait_for(
+                        self._client.send_file(
+                            target_entity,
+                            [str(p) for p in downloaded_files],
+                            caption=album_caption,
+                            supports_streaming=True,
+                            progress_callback=_up_cb,
+                        ),
+                        timeout=album_timeout,
                     )
                     self._state["reposted"] += len(downloaded_files)
                     self._state["bytes_transferred"] += total_batch_bytes
                     sent_ok = True
                     if delay > 0:
-                        await asyncio.sleep(delay)
+                        await self._sleep_or_stop(delay)
                     break
                 except FloodWaitError as e:
                     self._state["last_error"] = f"FloodWait up album {e.seconds} с"
-                    await asyncio.sleep(e.seconds + 3)
+                    if await self._sleep_or_stop(e.seconds + 3):
+                        return force_reupload
+                except (asyncio.TimeoutError, ConnectionError, OSError) as e:
+                    net_retries += 1
+                    self._state["last_error"] = (
+                        f"сеть album ({net_retries}/{MAX_NET_RETRIES}): {e}"
+                    )
+                    if net_retries > MAX_NET_RETRIES:
+                        break
+                    if await self._sleep_or_stop(3 * net_retries):
+                        return force_reupload
                 except Exception as e:
                     logger.warning(
                         "MediaRepost album upload failed, fallback 1-by-1: %s", e
@@ -811,22 +898,39 @@ class MediaRepostMod(loader.Module):
 
             if not sent_ok and not self._stop_event.is_set():
                 for p, m in zip(downloaded_files, downloaded_msgs):
+                    item_size = p.stat().st_size
+                    item_timeout = _upload_timeout(item_size)
+                    net_retries = 0
                     while not self._stop_event.is_set():
                         try:
-                            await self._client.send_file(
-                                target_entity,
-                                str(p),
-                                caption=self._build_caption(m, post_id, True),
-                                supports_streaming=(_media_kind(m) == "video"),
+                            await asyncio.wait_for(
+                                self._client.send_file(
+                                    target_entity,
+                                    str(p),
+                                    caption=self._build_caption(m, post_id, True),
+                                    supports_streaming=(_media_kind(m) == "video"),
+                                ),
+                                timeout=item_timeout,
                             )
                             self._state["reposted"] += 1
-                            self._state["bytes_transferred"] += p.stat().st_size
+                            self._state["bytes_transferred"] += item_size
                             if delay > 0:
-                                await asyncio.sleep(delay)
+                                await self._sleep_or_stop(delay)
                             break
                         except FloodWaitError as e:
                             self._state["last_error"] = f"FloodWait fallback {e.seconds} с"
-                            await asyncio.sleep(e.seconds + 3)
+                            if await self._sleep_or_stop(e.seconds + 3):
+                                return force_reupload
+                        except (asyncio.TimeoutError, ConnectionError, OSError) as e:
+                            net_retries += 1
+                            self._state["last_error"] = (
+                                f"сеть fallback msg {m.id} ({net_retries}/{MAX_NET_RETRIES}): {e}"
+                            )
+                            if net_retries > MAX_NET_RETRIES:
+                                self._state["skipped"] += 1
+                                break
+                            if await self._sleep_or_stop(3 * net_retries):
+                                return force_reupload
                         except Exception as e:
                             self._state["last_error"] = f"fallback msg {m.id}: {e}"
                             self._state["skipped"] += 1
@@ -855,6 +959,12 @@ class MediaRepostMod(loader.Module):
             else Path(tempfile.gettempdir()) / "heroku_mediarepost"
         )
         tmp_root.mkdir(parents=True, exist_ok=True)
+        for stale in tmp_root.glob("mr_*"):
+            if stale.is_file():
+                try:
+                    stale.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         current_cursor = self._get_cursor(cursor_key)
         stop_reason = "Канал перенесён полностью"
@@ -906,8 +1016,10 @@ class MediaRepostMod(loader.Module):
                         if post_has_comments:
                             comments: list[tuple[Message, str]] = []
                             last_done_comment = int(sub["last_comment_id"])
+                            comment_net_retries = 0
                             while not self._stop_event.is_set():
                                 try:
+                                    fetched: list[tuple[Message, str]] = []
                                     async for comment in self._client.iter_messages(
                                         source_entity, reply_to=msg.id, reverse=True
                                     ):
@@ -917,18 +1029,33 @@ class MediaRepostMod(loader.Module):
                                             continue
                                         kind = _media_kind(comment)
                                         if kind and kind in allowed_types:
-                                            comments.append((comment, kind))
+                                            fetched.append((comment, kind))
+                                    comments = fetched
                                     break
                                 except FloodWaitError as e:
                                     self._state["last_error"] = (
                                         f"FloodWait comments {e.seconds} с"
                                     )
-                                    await asyncio.sleep(e.seconds + 3)
+                                    if await self._sleep_or_stop(e.seconds + 3):
+                                        break
                                 except MsgIdInvalidError:
                                     break
+                                except (asyncio.TimeoutError, ConnectionError, OSError) as e:
+                                    comment_net_retries += 1
+                                    self._state["last_error"] = (
+                                        f"сеть comments {msg.id} ({comment_net_retries}/{MAX_NET_RETRIES}): {e}"
+                                    )
+                                    if comment_net_retries > MAX_NET_RETRIES:
+                                        break
+                                    if await self._sleep_or_stop(3 * comment_net_retries):
+                                        break
                                 except Exception as e:
                                     self._state["last_error"] = f"comments {msg.id}: {e}"
                                     break
+
+                            if self._stop_event.is_set():
+                                stop_reason = "Остановлено пользователем"
+                                break
 
                             batches: list[list[Message]] = []
                             cur_batch: list[Message] = []
@@ -984,14 +1111,18 @@ class MediaRepostMod(loader.Module):
                 except FloodWaitError as e:
                     wait_sec = e.seconds + 3
                     self._state["last_error"] = f"FloodWait channel {e.seconds} с"
-                    await asyncio.sleep(wait_sec)
+                    if await self._sleep_or_stop(wait_sec):
+                        stop_reason = "Остановлено пользователем"
+                        break
                 except (asyncio.TimeoutError, ConnectionError, OSError) as e:
                     page_net_errors += 1
                     self._state["last_error"] = f"сеть канала ({page_net_errors}/5): {e}"
                     if page_net_errors > 5:
                         stop_reason = f"Обрыв соединения: {e}"
                         break
-                    await asyncio.sleep(5 * page_net_errors)
+                    if await self._sleep_or_stop(5 * page_net_errors):
+                        stop_reason = "Остановлено пользователем"
+                        break
 
         except asyncio.CancelledError:
             stop_reason = "Отменено (выгрузка/рестарт модуля)"
@@ -1052,7 +1183,14 @@ class MediaRepostMod(loader.Module):
             )
             return
 
-        await self._start_job(source_entity, target_entity, args[0], args[1])
+        started = await self._start_job(source_entity, target_entity, args[0], args[1])
+        if not started:
+            await utils.answer(
+                message,
+                "<b>MediaRepost уже работает.</b> Останови через <code>.mrstop</code> "
+                "или проверь <code>.mrstatus</code>.",
+            )
+            return
 
         crypto_str = "⚡ cryptg" if HAS_CRYPTG else "🐢 pyaes (установи: pip install cryptg)"
         await utils.answer(
@@ -1072,8 +1210,15 @@ class MediaRepostMod(loader.Module):
     async def mrstop(self, message: Message):
         """— остановить перенос (курсор сохраняется, автопродолжение выключается)"""
         self._set_active_job(None)
+        resume_cancelled = False
+        if self._resume_task and not self._resume_task.done():
+            self._resume_task.cancel()
+            resume_cancelled = True
         if not self._task or self._task.done():
-            await utils.answer(message, "<b>MediaRepost сейчас не запущен.</b>")
+            if resume_cancelled:
+                await utils.answer(message, "<b>Автопродолжение MediaRepost отменено.</b>")
+            else:
+                await utils.answer(message, "<b>MediaRepost сейчас не запущен.</b>")
             return
         self._stop_event.set()
         await utils.answer(message, "<b>Останавливаю MediaRepost...</b>")
@@ -1146,7 +1291,8 @@ class MediaRepostMod(loader.Module):
                 await utils.answer(message, "<b>Курсоров нет.</b>")
                 return
             listing = "\n".join(
-                f"• <code>{k}</code> → пост <code>{v}</code>" for k, v in cursors.items()
+                f"• <code>{utils.escape_html(str(k))}</code> → пост <code>{v}</code>"
+                for k, v in cursors.items()
             )
             await utils.answer(
                 message,
@@ -1178,7 +1324,8 @@ class MediaRepostMod(loader.Module):
                 await utils.answer(message, "<b>Курсоров нет.</b>")
                 return
             listing = "\n".join(
-                f"• <code>{k}</code> → <code>{v}</code>" for k, v in cursors.items()
+                f"• <code>{utils.escape_html(str(k))}</code> → <code>{v}</code>"
+                for k, v in cursors.items()
             )
             await utils.answer(
                 message,
