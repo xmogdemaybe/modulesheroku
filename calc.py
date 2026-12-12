@@ -40,6 +40,7 @@
 # галлон американский, приставки данных — двоичные (1024). Пишем как удобно:
 # «5 mi to km», «178 см в футы», «98.6 F в C», «1024 mb в гб».
 
+import asyncio
 import logging
 import math
 import re
@@ -718,19 +719,22 @@ class CalculatorMod(loader.Module):
             f"💬 <i>{utils.escape_html(self._chat_name(message))}</i>"
         )
         try:
-            form = await self.inline.form(
-                header + "\n\nОткатить правку?",
-                message=chat,
-                reply_markup=[
-                    [
-                        {"text": "↩️ откатить", "callback": self._inline_undo,
-                         "args": (key,)},
-                        {"text": "ок", "callback": self._inline_keep, "args": (key,)},
-                    ]
-                ],
-                ttl=FORM_TTL,
-                force_me=True,
-                on_unload=lambda *_: self._undo.pop(key, None),
+            form = await asyncio.wait_for(
+                self.inline.form(
+                    header + "\n\nОткатить правку?",
+                    message=chat,
+                    reply_markup=[
+                        [
+                            {"text": "↩️ откатить", "callback": self._inline_undo,
+                             "args": (key,)},
+                            {"text": "ок", "callback": self._inline_keep, "args": (key,)},
+                        ]
+                    ],
+                    ttl=FORM_TTL,
+                    force_me=True,
+                    on_unload=lambda *_: self._undo.pop(key, None),
+                ),
+                20,
             )
         except Exception as exc:
             logger.warning("[Calculator] inline form failed: %r", exc)
@@ -786,7 +790,8 @@ class CalculatorMod(loader.Module):
             for prefix in self.get_prefixes():
                 if prefix and text.startswith(prefix):
                     return
-            ts = self._edited.get(message.id)
+            edit_key = (getattr(message, "chat_id", 0), message.id)
+            ts = self._edited.get(edit_key)
             if ts is not None and time.time() - ts < 300:
                 return
             stripped = text.strip()
@@ -803,7 +808,7 @@ class CalculatorMod(loader.Module):
                 logger.warning("[Calculator] edit failed (msg %s): %r", message.id, exc)
                 return
 
-            self._edited[message.id] = time.time()
+            self._edited[edit_key] = time.time()
             if len(self._edited) > 500:
                 cutoff = time.time() - 600
                 self._edited = {k: v for k, v in self._edited.items() if v > cutoff}

@@ -462,6 +462,10 @@ class SleepMod(loader.Module):
             in_schedule = self._is_in_schedule()
 
             if enabled:
+                # Исходящая .sleep летит и в watcher — помечаем id и сбрасываем активность
+                self._auto_reply_ids.append(message.id)
+                self._owner_last_active = None
+                self._persist_state(force=True)
                 # Автовыключение считаем только по включенному расписанию
                 auto_off = self._calc_auto_off(self._schedule_end_if_enabled())
                 self._set_db("sleep_auto_off_time", auto_off)
@@ -673,9 +677,8 @@ class SleepMod(loader.Module):
         """
         try:
             args = utils.get_args(message)
-            schedule = self._get_db("schedule", self.DEFAULT_SCHEDULE)
-            if not isinstance(schedule, dict):
-                schedule = dict(self.DEFAULT_SCHEDULE)
+            raw_schedule = self._get_db("schedule", self.DEFAULT_SCHEDULE)
+            schedule = dict(raw_schedule) if isinstance(raw_schedule, dict) else dict(self.DEFAULT_SCHEDULE)
 
             # Если без аргументов — переключаем статус ВКЛ/ВЫКЛ
             if not args:
@@ -749,9 +752,8 @@ class SleepMod(loader.Module):
         try:
             args = utils.get_args_raw(message).split(maxsplit=1)
 
-            excluded = self._get_db("excluded_users", self.DEFAULT_EXCLUDED)
-            if not isinstance(excluded, dict):
-                excluded = dict(self.DEFAULT_EXCLUDED)
+            raw_excluded = self._get_db("excluded_users", self.DEFAULT_EXCLUDED)
+            excluded = dict(raw_excluded) if isinstance(raw_excluded, dict) else dict(self.DEFAULT_EXCLUDED)
 
             # Если вызвали без аргументов — выводим список
             if not args or not args[0]:
@@ -802,9 +804,8 @@ class SleepMod(loader.Module):
         try:
             args = utils.get_args_raw(message).split(maxsplit=1)
 
-            replies = self._get_db("personal_replies", self.DEFAULT_PERSONAL)
-            if not isinstance(replies, dict):
-                replies = dict(self.DEFAULT_PERSONAL)
+            raw_replies = self._get_db("personal_replies", self.DEFAULT_PERSONAL)
+            replies = dict(raw_replies) if isinstance(raw_replies, dict) else dict(self.DEFAULT_PERSONAL)
 
             # Без аргументов — список
             if not args or not args[0]:

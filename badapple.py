@@ -95,12 +95,16 @@ class BadAppleMod(loader.Module):
             streak = self.get("err_streak", 0) + 1
             self.set("err_streak", streak)
             if streak == ERROR_STREAK_LIMIT:
-                await self._client.send_message(
-                    self.tg_id,
-                    "<b>BadApple: заливка встала.</b> "
-                    f"{ERROR_STREAK_LIMIT} ошибок подряд, последняя: {e}. "
-                    "Ретраи продолжаются, курсор на месте.",
-                )
+                try:
+                    await self._client.send_message(
+                        self.tg_id,
+                        "<b>BadApple: заливка встала.</b> "
+                        f"{ERROR_STREAK_LIMIT} ошибок подряд, последняя: "
+                        f"{utils.escape_html(str(e))}. "
+                        "Ретраи продолжаются, курсор на месте.",
+                    )
+                except Exception:
+                    logger.exception("Не удалось отправить уведомление BadApple")
         else:
             self.set("err_streak", 0)
         self.set("next_at", round(time.time() + delay))
@@ -117,7 +121,7 @@ class BadAppleMod(loader.Module):
         )
         text = (
             "<b>BadApple</b>\n"
-            f"Канал: <code>{self.get('channel', DEFAULT_CHANNEL)}</code>\n"
+            f"Канал: <code>{utils.escape_html(str(self.get('channel', DEFAULT_CHANNEL)))}</code>\n"
             f"Состояние: {state}\n"
             f"Залито: {self.get('uploaded', 0)}\n"
             f"Курсор (last_id): {self.get('last_id', 0)}\n"
@@ -179,10 +183,18 @@ class BadAppleMod(loader.Module):
         if not args:
             await utils.answer(message, "<b>Укажи username или ссылку на канал.</b>")
             return
-        channel = args.removeprefix("https://").removeprefix("t.me/").lstrip("@")
+        channel = (
+            args.removeprefix("https://")
+            .removeprefix("http://")
+            .removeprefix("t.me/")
+            .lstrip("@")
+            .split("/")[0]
+        )
         self.set("channel", channel)
         self._reset_cursor()
-        await utils.answer(message, f"<b>Канал: {channel}. Курсор сброшен.</b>")
+        await utils.answer(
+            message, f"<b>Канал: {utils.escape_html(channel)}. Курсор сброшен.</b>"
+        )
 
     @loader.command()
     async def badapple_reset(self, message: Message):
