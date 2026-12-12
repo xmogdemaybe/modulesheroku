@@ -445,6 +445,7 @@ class MediaDumpMod(loader.Module):
         self._task: asyncio.Task | None = None
         self._resume_task: asyncio.Task | None = None
         self._status_task: asyncio.Task | None = None
+        self._start_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
         self._unloading = False
         self._active_downloads: dict[str, dict] = {}
@@ -498,7 +499,12 @@ class MediaDumpMod(loader.Module):
     async def _auto_resume_job(self, job: dict):
         try:
             await asyncio.sleep(5)
-            if self._unloading or (self._task and not self._task.done()):
+            cur_job = self.get("active_job")
+            if (
+                self._unloading
+                or not (isinstance(cur_job, dict) and cur_job.get("active"))
+                or (self._task and not self._task.done())
+            ):
                 return
             raw_target = str(job.get("raw_target") or job.get("channel_id") or "")
             if not raw_target:
@@ -509,6 +515,9 @@ class MediaDumpMod(loader.Module):
                 or self.config["base_path"]
             ).expanduser()
             entity = await self._resolve_channel(raw_target)
+            cur_job = self.get("active_job")
+            if self._unloading or not (isinstance(cur_job, dict) and cur_job.get("active")):
+                return
             await self._start_job(
                 entity,
                 raw_target,
@@ -647,6 +656,13 @@ class MediaDumpMod(loader.Module):
 
         raise FileNotFoundError(f"Сообщение {msg.id} удалено или недоступно")
 
+    async def _sleep_or_stop(self, seconds: float) -> bool:
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return self._stop_event.is_set()
+
     async def _start_job(
         self,
         entity,
@@ -654,66 +670,73 @@ class MediaDumpMod(loader.Module):
         base_dir: Path,
         silent_notify: bool = False,
         sync_mode: bool = False,
-    ) -> Path:
-        title = (
-            getattr(entity, "title", None)
-            or getattr(entity, "username", None)
-            or str(entity.id)
-        )
-        channel_key = str(entity.id)
-        base_dir.mkdir(parents=True, exist_ok=True)
-        out_root = self._resolve_out_root(base_dir, channel_key, title, entity.id)
-        out_root.mkdir(parents=True, exist_ok=True)
+    ) -> Path | None:
+        async with self._start_lock:
+            if self._task and not self._task.done():
+                return None
 
-        await utils.run_sync(_cleanup_part_files, out_root)
+            title = (
+                getattr(entity, "title", None)
+                or getattr(entity, "username", None)
+                or str(entity.id)
+            )
+            channel_key = str(entity.id)
+            base_dir.mkdir(parents=True, exist_ok=True)
+            out_root = self._resolve_out_root(base_dir, channel_key, title, entity.id)
+            out_root.mkdir(parents=True, exist_ok=True)
 
-        self._set_channel_path(channel_key, base_dir)
-        self.set("saved_base_path", str(base_dir))
-        self.config["base_path"] = str(base_dir)
+            await utils.run_sync(_cleanup_part_files, out_root)
 
-        totals = self._get_channel_stats(channel_key)
-        self._pending_files = 0
-        self._pending_bytes = 0
-        self._stop_event.clear()
-        self._active_downloads.clear()
-        self._state = {
-            "running": True,
-            "sync_mode": sync_mode,
-            "reverse": bool(self.config["reverse"]),
-            "channel_id": entity.id,
-            "channel_title": title,
-            "target_dir": str(out_root),
-            "downloaded": 0,
-            "skipped": 0,
-            "bytes_downloaded": 0,
-            "total_downloaded": totals["downloaded"],
-            "total_bytes": totals["bytes"],
-            "last_id": 0 if sync_mode else self._get_cursor(channel_key),
-            "max_post_id": 0,
-            "posts_done": 0,
-            "posts_total": 0,
-            "current_post_id": 0,
-            "post_comments_done": 0,
-            "post_comments_total": 0,
-            "last_error": "",
-            "stop_reason": "",
-            "started_at": time.time(),
-        }
+            if self._task and not self._task.done():
+                return None
 
-        self._set_active_job(
-            {
-                "active": True,
+            self._set_channel_path(channel_key, base_dir)
+            self.set("saved_base_path", str(base_dir))
+            self.config["base_path"] = str(base_dir)
+
+            totals = self._get_channel_stats(channel_key)
+            self._pending_files = 0
+            self._pending_bytes = 0
+            self._stop_event.clear()
+            self._active_downloads.clear()
+            self._state = {
+                "running": True,
                 "sync_mode": sync_mode,
+                "reverse": bool(self.config["reverse"]),
                 "channel_id": entity.id,
-                "raw_target": raw_target,
-                "base_dir": str(base_dir),
+                "channel_title": title,
                 "target_dir": str(out_root),
+                "downloaded": 0,
+                "skipped": 0,
+                "bytes_downloaded": 0,
+                "total_downloaded": totals["downloaded"],
+                "total_bytes": totals["bytes"],
+                "last_id": 0 if sync_mode else self._get_cursor(channel_key),
+                "max_post_id": 0,
+                "posts_done": 0,
+                "posts_total": 0,
+                "current_post_id": 0,
+                "post_comments_done": 0,
+                "post_comments_total": 0,
+                "last_error": "",
+                "stop_reason": "",
+                "started_at": time.time(),
             }
-        )
 
-        self._task = asyncio.create_task(
-            self._dump_worker(entity, channel_key, out_root, sync_mode=sync_mode)
-        )
+            self._set_active_job(
+                {
+                    "active": True,
+                    "sync_mode": sync_mode,
+                    "channel_id": entity.id,
+                    "raw_target": raw_target,
+                    "base_dir": str(base_dir),
+                    "target_dir": str(out_root),
+                }
+            )
+
+            self._task = asyncio.create_task(
+                self._dump_worker(entity, channel_key, out_root, sync_mode=sync_mode)
+            )
 
         if silent_notify:
             try:
@@ -745,7 +768,8 @@ class MediaDumpMod(loader.Module):
             if getattr(msg, "document", None) and msg.media:
                 done = 0
                 it = self._client.iter_download(msg.media, request_size=chunk_bytes).__aiter__()
-                with open(part_path, "wb") as f:
+                f = await utils.run_sync(open, part_path, "wb")
+                try:
                     while True:
                         if self._stop_event.is_set():
                             return False
@@ -755,7 +779,7 @@ class MediaDumpMod(loader.Module):
                             )
                         except StopAsyncIteration:
                             break
-                        f.write(chunk)
+                        await utils.run_sync(f.write, chunk)
                         done += len(chunk)
                         elapsed = max(0.05, time.monotonic() - started)
                         self._active_downloads[track_key] = {
@@ -764,6 +788,12 @@ class MediaDumpMod(loader.Module):
                             "total": total_size or done,
                             "speed": done / elapsed,
                         }
+                finally:
+                    try:
+                        await utils.run_sync(f.close)
+                    except BaseException:
+                        f.close()
+                        raise
                 if not await utils.run_sync(_is_file_complete, part_path, msg, total_size):
                     actual = part_path.stat().st_size if part_path.exists() else 0
                     raise IOError(f"Битый или недокачанный файл ({actual}/{total_size} байт)")
@@ -882,7 +912,9 @@ class MediaDumpMod(loader.Module):
                 wait_sec = e.seconds + 3
                 logger.warning("MediaDump FloodWait: сплю %s с", wait_sec)
                 self._state["last_error"] = f"FloodWait {e.seconds} с"
-                await asyncio.sleep(wait_sec)
+                if await self._sleep_or_stop(wait_sec):
+                    part_path.unlink(missing_ok=True)
+                    return "Остановлено пользователем"
             except (asyncio.TimeoutError, ConnectionError, OSError) as e:
                 part_path.unlink(missing_ok=True)
                 net_retries += 1
@@ -897,6 +929,9 @@ class MediaDumpMod(loader.Module):
                     msg = await self._refresh_message(msg, entity, post_id=post_id)
                 except Exception:
                     pass
+            except asyncio.CancelledError:
+                part_path.unlink(missing_ok=True)
+                raise
             except Exception as e:
                 part_path.unlink(missing_ok=True)
                 logger.exception("MediaDump: ошибка скачивания msg %s", msg.id)
@@ -969,7 +1004,8 @@ class MediaDumpMod(loader.Module):
             except FloodWaitError as e:
                 wait_sec = e.seconds + 3
                 self._state["last_error"] = f"FloodWait comments {e.seconds} с"
-                await asyncio.sleep(wait_sec)
+                if await self._sleep_or_stop(wait_sec):
+                    return "Остановлено пользователем"
             except MsgIdInvalidError:
                 return None
             except (asyncio.TimeoutError, ConnectionError, OSError) as e:
@@ -1057,6 +1093,9 @@ class MediaDumpMod(loader.Module):
                 raise
             finally:
                 if active_tasks:
+                    if stop_reason or self._stop_event.is_set():
+                        for task in active_tasks:
+                            task.cancel()
                     await asyncio.gather(*active_tasks, return_exceptions=True)
 
             return stop_reason
@@ -1108,7 +1147,6 @@ class MediaDumpMod(loader.Module):
                         iter_kwargs["offset_id"] = current_cursor
 
                 try:
-                    finished_stream = True
                     msg_iter = self._client.iter_messages(entity, **iter_kwargs)
                     async for msg in msg_iter:
                         page_net_errors = 0
@@ -1117,7 +1155,6 @@ class MediaDumpMod(loader.Module):
                             self._state["posts_total"] = iter_total
                         if self._stop_event.is_set():
                             stop_reason = "Остановлено пользователем"
-                            finished_stream = True
                             break
 
                         date_dir_name = (
@@ -1178,13 +1215,14 @@ class MediaDumpMod(loader.Module):
                             self._set_cursor(channel_key, msg.id)
                         self._flush_channel_stats(channel_key)
 
-                    if finished_stream:
-                        break
+                    break
                 except FloodWaitError as e:
                     wait_sec = e.seconds + 3
                     logger.warning("MediaDump FloodWait на ленте канала: сплю %s с", wait_sec)
                     self._state["last_error"] = f"FloodWait channel {e.seconds} с"
-                    await asyncio.sleep(wait_sec)
+                    if await self._sleep_or_stop(wait_sec):
+                        stop_reason = "Остановлено пользователем"
+                        break
                 except (asyncio.TimeoutError, ConnectionError, OSError) as e:
                     page_net_errors += 1
                     self._state["last_error"] = f"сеть канала ({page_net_errors}/5): {e}"
@@ -1274,6 +1312,14 @@ class MediaDumpMod(loader.Module):
                 message,
                 f"<b>Не удалось создать папку</b> <code>{utils.escape_html(str(base_dir))}</code>: "
                 f"<code>{utils.escape_html(str(e))}</code>",
+            )
+            return
+
+        if out_root is None:
+            await utils.answer(
+                message,
+                "<b>MediaDump уже работает.</b> Останови через <code>.mdstop</code> "
+                "или проверь <code>.mdstatus</code>.",
             )
             return
 
@@ -1386,8 +1432,18 @@ class MediaDumpMod(loader.Module):
     async def mdstop(self, message: Message):
         """— остановить текущую выгрузку (курсор сохраняется, автопродолжение выключается)"""
         self._set_active_job(None)
+        resume_cancelled = False
+        if self._resume_task and not self._resume_task.done():
+            self._resume_task.cancel()
+            resume_cancelled = True
         if not self._task or self._task.done():
-            await utils.answer(message, "<b>MediaDump сейчас не запущен.</b>")
+            if resume_cancelled:
+                await utils.answer(
+                    message,
+                    "<b>Автопродолжение MediaDump отменено.</b>",
+                )
+            else:
+                await utils.answer(message, "<b>MediaDump сейчас не запущен.</b>")
             return
         self._stop_event.set()
         await utils.answer(
@@ -1418,7 +1474,7 @@ class MediaDumpMod(loader.Module):
             total_disk_str = _fmt_bytes(total_disk_bytes)
             disk_line = f"Свободно на диске: <code>{free_str}</code> из <code>{total_disk_str}</code>"
         except Exception as e:
-            disk_line = f"Свободно на диске: <code>ошибка: {e}</code>"
+            disk_line = f"Свободно на диске: <code>ошибка: {utils.escape_html(str(e))}</code>"
 
         try:
             disk_files, disk_bytes = await self._get_disk_file_stats(target_path)
@@ -1727,7 +1783,7 @@ class MediaDumpMod(loader.Module):
             for k, v in cursors.items():
                 p = paths.get(k, self.config["base_path"])
                 lines.append(
-                    f"• <code>{k}</code> → пост <code>{v}</code> | "
+                    f"• <code>{utils.escape_html(str(k))}</code> → пост <code>{utils.escape_html(str(v))}</code> | "
                     f"<code>{utils.escape_html(str(p))}</code>"
                 )
             lines.append(
@@ -1769,7 +1825,8 @@ class MediaDumpMod(loader.Module):
                 await utils.answer(message, "<b>Сохранённых курсоров нет.</b>")
                 return
             listing = "\n".join(
-                f"• <code>{k}</code> → <code>{v}</code>" for k, v in cursors.items()
+                f"• <code>{utils.escape_html(str(k))}</code> → <code>{utils.escape_html(str(v))}</code>"
+                for k, v in cursors.items()
             )
             await utils.answer(
                 message,
