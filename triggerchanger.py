@@ -662,7 +662,7 @@ class TriggerChangerMod(loader.Module):
         """Есть ли смысл стучаться в телегу. Если коннект лежит, запрос всё равно
         не пройдёт, а каждая попытка — это сообщение с трейсбеком в чат логов."""
         try:
-            return bool(self.client.is_online())
+            return bool(self.client.is_connected())
         except Exception:
             return True  # не смогли проверить — действуем как обычно
 
@@ -680,9 +680,19 @@ class TriggerChangerMod(loader.Module):
             self._log_once("offline", logging.DEBUG, "[TriggerChanger] связи нет — пропускаем запрос")
             return False
         async with self._send_lock:
+            if self._flood_until > time.time():
+                return False
+            if not self._online():
+                self._log_once("offline", logging.DEBUG, "[TriggerChanger] связи нет — пропускаем запрос")
+                return False
             gap = self._last_send + SEND_GAP - time.monotonic()
             if gap > 0:
                 await asyncio.sleep(gap)
+                if self._flood_until > time.time():
+                    return False
+                if not self._online():
+                    self._log_once("offline", logging.DEBUG, "[TriggerChanger] связи нет — пропускаем запрос")
+                    return False
             self._last_send = time.monotonic()
         return True
 
@@ -873,8 +883,13 @@ class TriggerChangerMod(loader.Module):
             self._log_once(
                 "undo-form", logging.WARNING, "[TriggerChanger] undo form failed: %r", exc
             )
+            self._undo.pop(key, None)
             return
         if not form:
+            self._undo.pop(key, None)
+            return
+        if self._undo.get(key) is not entry:
+            self._spawn(self._kill_form(form))
             return
         entry["form"] = form
         self._form_timer(
@@ -1102,6 +1117,8 @@ class TriggerChangerMod(loader.Module):
             for pid, f in zip(pids, files):
                 if not await self._pace():
                     break
+                if isinstance(f, io.BytesIO):
+                    f.seek(0)
                 one = await self._send_photo(send, pid, f)
                 if one is not None:
                     msgs.append(one)
@@ -1677,7 +1694,7 @@ class TriggerChangerMod(loader.Module):
         if entry is None:
             await self._menu_gone(call)
             return
-        if entry.get("mode") == "regex":
+        if entry.get("mode") == "regex" and key != "case":
             await self._menu_answer(
                 call, "в regex-режиме не работает — впиши условие в саму регулярку", True
             )
@@ -1875,8 +1892,18 @@ class TriggerChangerMod(loader.Module):
         uid = message.sender_id
         # меню могло остаться от прошлого чата: старое ожидание картинки не должно
         # переживать новое открытие
+        old_form = self._menu_forms.get(uid)
+        self._form_timer_cancel(f"menu:{uid}")
         self._menu_state_clear(uid)
+        if old_form is not None:
+            self._spawn(self._kill_form(old_form, pace=False))
         text, markup, _ = self._menu_list(1)
+        form_ref = [None]
+
+        def _on_unload(*_):
+            if form_ref[0] is not None and self._menu_forms.get(uid) is form_ref[0]:
+                self._menu_state_clear(uid)
+
         try:
             form = await self._open_form(
                 text,
@@ -1884,7 +1911,7 @@ class TriggerChangerMod(loader.Module):
                 reply_markup=markup,
                 ttl=MENU_TTL,
                 force_me=True,
-                on_unload=lambda *_: self._menu_state_clear(uid),
+                on_unload=_on_unload,
             )
         except Exception as exc:
             logger.warning("[TriggerChanger] menu form failed: %r", exc)
@@ -1896,6 +1923,10 @@ class TriggerChangerMod(loader.Module):
                 "Смотри <code>.replist</code>, добавляй через <code>.repadd</code>.",
             )
             return
+        form_ref[0] = form
+        prev = self._menu_forms.get(uid)
+        if prev is not None and prev is not form:
+            self._spawn(self._kill_form(prev, pace=False))
         # форма понадобится watcher'у, чтобы обновить карточку после загрузки фото;
         # чат запоминаем, чтобы картинку правила ждать именно здесь
         self._menu_forms[uid] = form
