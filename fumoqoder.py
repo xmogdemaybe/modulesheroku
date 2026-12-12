@@ -452,6 +452,41 @@ class FumoQoder(loader.Module):
                 posts.append(item)
         return posts
 
+    async def _src_reddit_archive(
+        self,
+        url: str,
+        size_key: str,
+        sub: str,
+        is_eligible=None,
+        need: int = 4,
+        label: str = "archive",
+    ) -> list:
+        check = is_eligible or (lambda _: True)
+        params = {"subreddit": sub, size_key: "100", "sort": "desc"}
+        now = int(time.time())
+        params["before"] = str(random.randint(now - 2 * 365 * 24 * 3600, now))
+        payload = await self._json(url, params, headers={"User-Agent": USER_AGENT})
+        items = payload.get("data", []) if isinstance(payload, dict) else []
+        posts = self._reddit_parse(items, sub)
+        if sum(1 for p in posts if check(p)) >= need:
+            return posts
+        params.pop("before")
+        try:
+            payload = await self._json(url, params, headers={"User-Agent": USER_AGENT})
+        except Exception as exc:
+            if any(check(p) for p in posts):
+                logger.warning(
+                    "[FumoQoder] %s fallback fetch failed (%r), using partial results",
+                    label, exc,
+                )
+                return posts
+            raise
+        items = payload.get("data", []) if isinstance(payload, dict) else []
+        by_id = {p["id"]: p for p in posts}
+        for p in self._reddit_parse(items, sub):
+            by_id.setdefault(p["id"], p)
+        return list(by_id.values())
+
     async def _src_reddit_arctic(self, sub: str, is_eligible=None, need: int = 4) -> list:
         """Arctic Shift (arctic-shift.photon-reddit.com): a third-party Reddit archive.
 
@@ -460,36 +495,10 @@ class FumoQoder(loader.Module):
         (i.redd.it) is not blocked at all — so listing via archive + download via
         CDN works where direct Reddit does not. Data is newest-first, slightly delayed.
         """
-        check = is_eligible or (lambda _: True)
-        params = {"subreddit": sub, "limit": "100", "sort": "desc"}
-        now = int(time.time())
-        params["before"] = str(random.randint(now - 2 * 365 * 24 * 3600, now))
-        payload = await self._json(
+        return await self._src_reddit_archive(
             "https://arctic-shift.photon-reddit.com/api/posts/search",
-            params,
-            headers={"User-Agent": USER_AGENT},
+            "limit", sub, is_eligible=is_eligible, need=need, label="arctic",
         )
-        items = payload.get("data", []) if isinstance(payload, dict) else []
-        posts = self._reddit_parse(items, sub)
-        if sum(1 for p in posts if check(p)) >= need:
-            return posts
-        params.pop("before")
-        try:
-            payload = await self._json(
-                "https://arctic-shift.photon-reddit.com/api/posts/search",
-                params,
-                headers={"User-Agent": USER_AGENT},
-            )
-        except Exception as exc:
-            if any(check(p) for p in posts):
-                logger.warning("[FumoQoder] arctic fallback fetch failed (%r), using partial results", exc)
-                return posts
-            raise
-        items = payload.get("data", []) if isinstance(payload, dict) else []
-        by_id = {p["id"]: p for p in posts}
-        for p in self._reddit_parse(items, sub):
-            by_id.setdefault(p["id"], p)
-        return list(by_id.values())
 
     async def _src_reddit_pullpush(self, sub: str, is_eligible=None, need: int = 4) -> list:
         """PullPush (api.pullpush.io): the Pushshift successor, a second Reddit archive.
@@ -498,36 +507,10 @@ class FumoQoder(loader.Module):
         archive is down or rate-limited the other usually still answers. Like Arctic it
         serves i.redd.it image URLs, which aren't IP-blocked the way reddit.com is.
         """
-        check = is_eligible or (lambda _: True)
-        params = {"subreddit": sub, "size": "100", "sort": "desc"}
-        now = int(time.time())
-        params["before"] = str(random.randint(now - 2 * 365 * 24 * 3600, now))
-        payload = await self._json(
+        return await self._src_reddit_archive(
             "https://api.pullpush.io/reddit/search/submission/",
-            params,
-            headers={"User-Agent": USER_AGENT},
+            "size", sub, is_eligible=is_eligible, need=need, label="pullpush",
         )
-        items = payload.get("data", []) if isinstance(payload, dict) else []
-        posts = self._reddit_parse(items, sub)
-        if sum(1 for p in posts if check(p)) >= need:
-            return posts
-        params.pop("before")
-        try:
-            payload = await self._json(
-                "https://api.pullpush.io/reddit/search/submission/",
-                params,
-                headers={"User-Agent": USER_AGENT},
-            )
-        except Exception as exc:
-            if any(check(p) for p in posts):
-                logger.warning("[FumoQoder] pullpush fallback fetch failed (%r), using partial results", exc)
-                return posts
-            raise
-        items = payload.get("data", []) if isinstance(payload, dict) else []
-        by_id = {p["id"]: p for p in posts}
-        for p in self._reddit_parse(items, sub):
-            by_id.setdefault(p["id"], p)
-        return list(by_id.values())
 
     def _reddit_mode(self) -> str:
         """Effective reddit listing mode; legacy 'json' (direct Reddit) maps to auto."""
@@ -1330,8 +1313,8 @@ class FumoQoder(loader.Module):
         """Set target chat: .fumotarget @name|id, reply to a message, or empty for current chat"""
         args = utils.get_args_raw(message).strip()
         if args:
-            raw: Any = int(args) if args.lstrip("-").isdigit() else args
             try:
+                raw: Any = int(args) if args.removeprefix("-").isdigit() else args
                 entity = await self.client.get_entity(raw)
             except Exception as exc:
                 await utils.answer(
